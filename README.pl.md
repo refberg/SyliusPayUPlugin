@@ -36,6 +36,10 @@ Poza zakresem: zapisane karty, płatności cykliczne, osadzony formularz karty, 
 | 2.2.15+ | 8.2–8.4 | 6.4, 7.4                                |
 | 2.3.5+  | 8.3–8.5 | 6.4, 7.4, 8.x (8.x wymaga PHP 8.4+)     |
 
+API Platform 5.1 nie jest jeszcze obsługiwane: z Syliusem 2.3.5 alias API Platform
+`ApiPlatform\Metadata\UriVariablesFromIriInterface` wskazuje klasę Syliusa, która nie implementuje tego interfejsu,
+dlatego plugin deklaruje `conflict` z `api-platform/symfony` 5.1+.
+
 Sklep Syliusa (`SyliusShopBundle`) i panel admina (`SyliusAdminBundle`) są opcjonalne, więc plugin działa także
 w aplikacjach udostępniających tylko API.
 
