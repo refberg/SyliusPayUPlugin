@@ -337,9 +337,10 @@ the refund payment request is marked as failed and an error is logged. The refun
 in the PayU panel. Sylius does not retry a failed request automatically, also when PayU was unavailable
 (timeout, HTTP 5xx).
 
-If a PayU notification changed the payment state after the payment was loaded (for example a refund made in
-the PayU panel), the refund fails with `Doctrine\ORM\OptimisticLockException` (HTTP 409 in the API, an error page in
-the admin panel) and nothing is saved; reload the page and check the payment again.
+If a PayU notification changed the payment state after the payment was loaded (for example a full refund made in
+the PayU panel), the state written by the notification is kept: the refund either completes without calling PayU,
+because the notification already recorded the refund, or fails with `Doctrine\ORM\OptimisticLockException` (HTTP 409
+in the API, an error page in the admin panel) without saving anything; reload the page and check the payment again.
 
 ### Cancellation
 
