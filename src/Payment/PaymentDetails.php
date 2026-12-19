@@ -17,7 +17,8 @@ use function is_string;
  * Typed access to the PayU data stored in Payment::$details[PayUGateway::DETAILS_KEY].
  *
  * Shape:
- *   orders:             map orderId => {ext_order_id, status, amount, currency}
+ *   orders:             map orderId => {ext_order_id, status, amount, currency, method_code}
+ *                       (method_code: payment method that created the PayU order; missing in orders created before 1.1)
  *   current_order_id:   PayU order created most recently for this payment
  *   completed_order_id: PayU order that completed this payment
  *   refunds:            map extRefundId => {refund_id, status, amount, currency}
@@ -54,7 +55,7 @@ final class PaymentDetails
         $this->payment->setDetails($details);
     }
 
-    public function addOrder(string $orderId, string $extOrderId, int $amount, string $currency): void
+    public function addOrder(string $orderId, string $extOrderId, int $amount, string $currency, ?string $methodCode = null): void
     {
         $orders = $this->orders();
         $orders[$orderId] = [
@@ -63,6 +64,9 @@ final class PaymentDetails
             'amount' => $amount,
             'currency' => $currency,
         ];
+        if (null !== $methodCode) {
+            $orders[$orderId]['method_code'] = $methodCode;
+        }
         $this->data['orders'] = $orders;
         $this->data['current_order_id'] = $orderId;
     }
@@ -89,6 +93,13 @@ final class PaymentDetails
     public function getExtOrderId(string $orderId): ?string
     {
         $value = $this->orders()[$orderId]['ext_order_id'] ?? null;
+
+        return is_string($value) ? $value : null;
+    }
+
+    public function getOrderMethodCode(string $orderId): ?string
+    {
+        $value = $this->orders()[$orderId]['method_code'] ?? null;
 
         return is_string($value) ? $value : null;
     }

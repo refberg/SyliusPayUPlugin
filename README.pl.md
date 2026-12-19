@@ -291,18 +291,26 @@ nadal należy do płatności. Można je opłacić tylko wtedy, gdy nie zostało 
 lokalnie statusu `NEW` (więc plugin nie prosił PayU o anulowanie) albo PayU go nie anulowało. Płatność opłaca powiadomienie albo sprawdzenie statusu (powrót klienta
 z PayU lub żądanie płatności `status` przez API), gdy API PayU potwierdzi opłacenie zamówienia; plugin przywraca
 w płatności opłaconą metodę PayU, zapisuje ostrzeżenie `paid_with_previous_payment_method` i loguje ostrzeżenie.
-Dzięki temu zwroty tej płatności z Syliusa trafiają do PayU.
+Dzięki temu zwroty tej płatności z Syliusa trafiają do PayU. Sprawdzenie statusu odczytuje każde zamówienie PayU
+z danymi dostępowymi metody PayU, która je utworzyła (zapisywanej w szczegółach płatności od wersji 1.1).
+Zamówienia sprzed wersji 1.1 i zamówienia, których metodę usunięto, są odczytywane z metodą żądania płatności.
+Zamówienie, którego metoda nie jest już skonfigurowaną metodą PayU (niepełne ustawienia albo inna bramka), jest
+pomijane z ostrzeżeniem w logu, a pozostałe zamówienia są sprawdzane dalej.
 
 Płatność anulowana w Syliusie, zanim stare zamówienie PayU zostanie opłacone, ma nadal nową metodę, więc anulowanie
 może do tego zamówienia nie trafić:
 
-- Inna metoda PayU: anulowanie jest wysyłane z danymi dostępowymi nowej metody. Dla zamówienia z innego POS PayU
-  powinno je odrzucić; żądanie jest wtedy oznaczane jako nieudane, a błąd trafia do logu.
+- Inna metoda PayU: każde zamówienie PayU jest anulowane z danymi dostępowymi metody PayU, która je utworzyła.
+  Zamówienia sprzed wersji 1.1, które nie mają zapisanej tej metody, i zamówienia, których metodę usunięto, są
+  anulowane z danymi nowej metody; dla zamówienia z innego POS PayU powinno to odrzucić. Gdy PayU odrzuci anulowanie
+  albo metoda, która utworzyła zamówienie, nie jest już skonfigurowaną metodą PayU (niepełne ustawienia albo inna
+  bramka), to zamówienie nie jest anulowane, a błąd trafia do logu; pozostałe zamówienia są anulowane, a żądanie jest
+  oznaczane jako nieudane.
 - Metoda spoza PayU: anulowanie nie trafia do PayU. Stare zamówienie PayU zostaje otwarte, chyba że zostało anulowane
   przy zmianie metody (patrz wyżej); jeśli klient je opłaci,
   płatność pozostaje anulowana i dostaje ostrzeżenie `payment_completed_after_failure`.
 
-W obu przypadkach zwrot lub anulowanie trzeba zrobić w panelu PayU.
+Gdy anulowanie nie trafi do zamówienia, zwrot lub anulowanie trzeba zrobić w panelu PayU.
 
 Powiadomienia bez podpisu lub z błędnym podpisem dostają odpowiedź HTTP 400 i nie są zapisywane. Powiadomienia
 dotyczące nieznanych zamówień dostają HTTP 404. Gdy metoda płatności PayU nie jest skonfigurowana, endpoint odpowiada HTTP 503. Gdy API PayU jest niedostępne albo odrzuca dane dostępowe pluginu

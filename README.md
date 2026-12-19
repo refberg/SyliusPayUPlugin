@@ -290,18 +290,24 @@ not `NEW` locally at the switch (so the plugin did not ask PayU to cancel it) or
 or by a status check (the customer's return from PayU or the `status` payment request through the API) once
 the PayU API confirms the order is paid; the plugin sets the payment method back to the PayU method that was paid,
 records the `paid_with_previous_payment_method` warning and logs a warning. Refunds of that payment from Sylius
-therefore reach PayU.
+therefore reach PayU. The status check reads each PayU order with the credentials of the PayU method that created it
+(stored in the payment details since 1.1). Orders created before 1.1 and orders whose method was deleted are read
+with the method of the payment request. An order whose method is no longer a configured PayU method (incomplete
+settings or another gateway) is skipped with a warning in the log, and the other orders are still checked.
 
 A payment cancelled in Sylius before the old PayU order is paid still has the new method, so the cancellation may not
 reach that order:
 
-- Another PayU method: the cancellation is sent with the new method's credentials. For an order of another POS PayU
-  is expected to refuse it; the payment request then fails and an error is logged.
+- Another PayU method: each PayU order is cancelled with the credentials of the PayU method that created it. Orders
+  created before 1.1, which do not store that method, and orders whose method was deleted are cancelled with the new
+  method's credentials; for an order of another POS PayU is expected to refuse it. When PayU refuses it or the
+  method that created the order is no longer a configured PayU method (incomplete settings or another gateway), that
+  order is not cancelled and an error is logged, the other orders are still cancelled, and the payment request fails.
 - A method outside PayU: the cancellation is not sent to PayU. The old PayU order stays open unless it was cancelled
   at the method switch (see above); if the customer pays it,
   the payment stays cancelled and gets the `payment_completed_after_failure` warning.
 
-In both cases refund or cancel the order in the PayU panel.
+When the cancellation does not reach the order, refund or cancel it in the PayU panel.
 
 Notifications with a missing or invalid signature get HTTP 400 and are not stored. Notifications for unknown
 orders get HTTP 404. When the PayU payment method is not configured, the endpoint answers with HTTP 503. When the PayU API cannot be reached or rejects the plugin credentials (HTTP 401/403),

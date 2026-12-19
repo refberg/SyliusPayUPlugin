@@ -16,7 +16,9 @@ use Refberg\SyliusPayUPlugin\Payment\PaymentStateApplierInterface;
 use Refberg\SyliusPayUPlugin\Payment\PaymentSynchronizerInterface;
 use Sylius\Abstraction\StateMachine\StateMachineInterface;
 use Sylius\Bundle\PaymentBundle\Provider\PaymentRequestProviderInterface;
+use Sylius\Component\Payment\Model\PaymentMethodInterface;
 use Sylius\Component\Payment\Model\PaymentRequestInterface;
+use Sylius\Component\Payment\Repository\PaymentMethodRepositoryInterface;
 use Sylius\Component\Payment\Repository\PaymentRequestRepositoryInterface;
 use function array_slice;
 
@@ -31,6 +33,7 @@ final readonly class StatusPaymentRequestHandler
 
     /**
      * @param PaymentRequestRepositoryInterface<PaymentRequestInterface>|null $paymentRequestRepository
+     * @param PaymentMethodRepositoryInterface<PaymentMethodInterface>|null $paymentMethodRepository
      */
     public function __construct(
         private PaymentRequestProviderInterface $paymentRequestProvider,
@@ -40,6 +43,7 @@ final readonly class StatusPaymentRequestHandler
         private StateMachineInterface $stateMachine,
         private LoggerInterface $logger = new NullLogger(),
         private ?PaymentRequestRepositoryInterface $paymentRequestRepository = null,
+        private ?PaymentMethodRepositoryInterface $paymentMethodRepository = null,
     ) {
     }
 
@@ -55,8 +59,21 @@ final readonly class StatusPaymentRequestHandler
 
             $details = PaymentDetails::of($payment);
             foreach (array_slice($details->getOpenOrderIds(), 0, 3) as $orderId) {
-                if (PaymentStateApplierInterface::RESULT_COMPLETED === $this->synchronizer->synchronize($payment, $orderId, $credentials)) {
-                    $this->restorePaidMethod($payment, $method, $orderId);
+                $orderMethod = $this->orderMethod($this->paymentMethodRepository, $details, $orderId, $method);
+
+                try {
+                    $orderCredentials = $orderMethod === $method ? $credentials : $this->credentialsResolver->resolve($orderMethod);
+                } catch (InvalidConfigurationException $exception) {
+                    $this->logger->warning('Skipped PayU order status check: the payment method that created the order is not usable.', [
+                        'payment_id' => $payment->getId(),
+                        'payu_order_id' => $orderId,
+                        'reason' => $exception->getMessage(),
+                    ]);
+
+                    continue;
+                }
+                if (PaymentStateApplierInterface::RESULT_COMPLETED === $this->synchronizer->synchronize($payment, $orderId, $orderCredentials)) {
+                    $this->restorePaidMethod($payment, $orderMethod, $orderId);
                 }
             }
             $this->closeCaptureRequests($this->paymentRequestRepository, $payment);
