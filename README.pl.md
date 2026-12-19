@@ -331,6 +331,10 @@ Sylius oznacza płatność jako zwróconą od razu, zanim PayU potwierdzi zwrot.
 zwrotu zostaje oznaczone jako nieudane i zapisywany jest błąd w logu. Wtedy zwrot trzeba obsłużyć w panelu PayU.
 Sylius nie ponawia nieudanego żądania automatycznie, także gdy PayU było niedostępne (timeout, HTTP 5xx).
 
+Jeśli powiadomienie PayU zmieniło stan płatności po jej wczytaniu (np. zwrot zlecony w panelu PayU), zwrot kończy się
+wyjątkiem `Doctrine\ORM\OptimisticLockException` (HTTP 409 w API, strona błędu w panelu administracyjnym) i nic nie
+zostaje zapisane; odśwież stronę i sprawdź płatność ponownie.
+
 ### Anulowanie
 
 Gdy płatność PayU zostanie anulowana w Syliusie (np. razem z zamówieniem), plugin anuluje w PayU wszystkie
@@ -340,6 +344,15 @@ nie jest potem `CANCELED` (np. zostało już opłacone), żądanie anulowania je
 jest błąd w logu. Późniejsze powiadomienie COMPLETED zostaje zapisane jako ostrzeżenie, a płatność nie zostaje opłacona.
 Sylius nie ponawia nieudanego żądania anulowania automatycznie, także gdy PayU było niedostępne (timeout, HTTP 5xx);
 sprawdź wtedy zamówienie w panelu PayU.
+
+Jeśli powiadomienie PayU zmieniło stan płatności po jej wczytaniu (np. COMPLETED albo PENDING, które przenosi ją
+z `new` do `processing`), anulowanie kończy się wyjątkiem `Doctrine\ORM\OptimisticLockException` (HTTP 409 w API,
+strona błędu w panelu administracyjnym) i nic nie zostaje zapisane, więc np. opłacona płatność nie zostaje nadpisana
+jako anulowana; odśwież stronę i zdecyduj ponownie (np. zwróć płatność). Komenda `sylius:cancel-unpaid-orders`
+przerywa się na tym wyjątku; część zamówień bieżącej paczki anulowanych przed nim może być już zapisana, pozostałe
+(w tym zamówienie z konfliktem) nie, a następne uruchomienie je dokończy. Przed tym uruchomieniem chroni zamówienie dopiero
+opłacona płatność (COMPLETED): przy płatności tylko w stanie `processing` (PENDING) zamówienie zostaje
+w `awaiting_payment`, więc następne uruchomienie anuluje je razem z zamówieniem w PayU.
 
 ### Zwroty zlecone w panelu PayU
 

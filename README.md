@@ -331,6 +331,10 @@ the refund payment request is marked as failed and an error is logged. The refun
 in the PayU panel. Sylius does not retry a failed request automatically, also when PayU was unavailable
 (timeout, HTTP 5xx).
 
+If a PayU notification changed the payment state after the payment was loaded (for example a refund made in
+the PayU panel), the refund fails with `Doctrine\ORM\OptimisticLockException` (HTTP 409 in the API, an error page in
+the admin panel) and nothing is saved; reload the page and check the payment again.
+
 ### Cancellation
 
 When a PayU payment is cancelled in Sylius (for example when the order is cancelled), the plugin cancels every
@@ -339,6 +343,15 @@ back, because PayU accepts the cancel of an already paid order too. If PayU refu
 `CANCELED` afterwards (for example it was already paid), the cancel payment request is marked as failed and an error
 is logged; the later COMPLETED notification is recorded as a warning and the payment is not completed. Sylius does not retry a failed
 cancel request automatically, also when PayU was unavailable (timeout, HTTP 5xx); check the order in the PayU panel.
+
+If a PayU notification changed the payment state after the payment was loaded (for example COMPLETED, or PENDING
+moving it from `new` to `processing`), the cancellation fails with `Doctrine\ORM\OptimisticLockException` (HTTP 409 in the
+API, an error page in the admin panel) and nothing is saved, so for example a paid payment is not overwritten as
+cancelled; reload the page and decide again (for example refund the payment). The `sylius:cancel-unpaid-orders` command
+stops on this exception; some orders of the current batch cancelled before it may already be saved, the others
+(including the conflicting order) are not, and the next run finishes them. Only a paid (COMPLETED) payment protects
+the order from that run: with a payment that is only `processing` (PENDING) the order stays in `awaiting_payment`,
+so the next run cancels it together with its PayU order.
 
 ### Refunds made in the PayU panel
 
