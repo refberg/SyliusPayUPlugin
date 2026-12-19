@@ -45,6 +45,7 @@ final class ShopPaymentFlowTest extends IntegrationTestCase
 
         self::assertSame('new', $this->reloadPayment($payment)->getState());
         self::assertSame($orderId, $this->details($payment)->getCurrentOrderId());
+        self::assertSame(self::METHOD_CODE, $this->details($payment)->getOrderMethodCode($orderId));
     }
 
     public function test_opening_the_pay_page_again_reuses_the_payu_order(): void
@@ -415,6 +416,31 @@ final class ShopPaymentFlowTest extends IntegrationTestCase
 
         self::assertSame(self::METHOD_CODE, $this->paymentRequests(PaymentRequestInterface::ACTION_REFUND)[0]->getMethod()->getCode());
         self::assertCount(1, $this->payu->requests('POST', '#/orders/' . $orderId . '/refunds$#'));
+    }
+
+    #[TestWith([FakePayU::POS_ID, FakePayU::SECOND_KEY])]
+    #[TestWith(['999999', 'other-second-key'])]
+    public function test_returning_from_the_order_of_another_payu_method_checks_the_old_order_with_the_method_that_created_it(string $posId, string $secondKey): void
+    {
+        $payment = $this->createPlacedOrder();
+        $this->payInShop();
+        $firstOrderId = $this->payu->lastOrderId();
+
+        $payment = $this->reloadPayment($payment);
+        $payment->setMethod($this->createPayUMethod('PAYU2', $posId, $secondKey));
+        $this->em()->flush();
+        $this->payInShop();
+        $secondOrderId = $this->payu->lastOrderId();
+        self::assertNotSame($firstOrderId, $secondOrderId);
+
+        $this->payu->setOrderStatus($firstOrderId, 'COMPLETED');
+        $this->client->request('GET', (string) parse_url($this->payu->order($secondOrderId)['continueUrl'], PHP_URL_PATH));
+        self::assertTrue($this->client->getResponse()->isRedirect());
+
+        $payment = $this->reloadPayment($payment);
+        self::assertSame('completed', $payment->getState());
+        self::assertSame(self::METHOD_CODE, $payment->getMethod()?->getCode());
+        self::assertSame([['type' => PaymentDetails::WARNING_PAYMENT_METHOD_CHANGED, 'order_id' => $firstOrderId]], PaymentDetails::of($payment)->warnings());
     }
 
     public function test_notification_for_another_payu_method_never_pays_the_payment(): void

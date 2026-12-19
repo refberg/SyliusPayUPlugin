@@ -291,18 +291,26 @@ nadal należy do płatności. Można je opłacić tylko wtedy, gdy nie zostało 
 lokalnie statusu `NEW` (więc plugin nie prosił PayU o anulowanie) albo PayU go nie anulowało. Płatność opłaca powiadomienie albo sprawdzenie statusu (powrót klienta
 z PayU lub żądanie płatności `status` przez API), gdy API PayU potwierdzi opłacenie zamówienia; plugin przywraca
 w płatności opłaconą metodę PayU, zapisuje ostrzeżenie `paid_with_previous_payment_method` i loguje ostrzeżenie.
-Dzięki temu zwroty tej płatności z Syliusa trafiają do PayU.
+Dzięki temu zwroty tej płatności z Syliusa trafiają do PayU. Sprawdzenie statusu odczytuje każde zamówienie PayU
+z danymi dostępowymi metody PayU, która je utworzyła (zapisywanej w szczegółach płatności od wersji 1.1).
+Zamówienia sprzed wersji 1.1 i zamówienia, których metodę usunięto, są odczytywane z metodą żądania płatności.
+Zamówienie, którego metoda nie jest już skonfigurowaną metodą PayU (niepełne ustawienia albo inna bramka), jest
+pomijane z ostrzeżeniem w logu, a pozostałe zamówienia są sprawdzane dalej.
 
 Płatność anulowana w Syliusie, zanim stare zamówienie PayU zostanie opłacone, ma nadal nową metodę, więc anulowanie
 może do tego zamówienia nie trafić:
 
-- Inna metoda PayU: anulowanie jest wysyłane z danymi dostępowymi nowej metody. Dla zamówienia z innego POS PayU
-  powinno je odrzucić; żądanie jest wtedy oznaczane jako nieudane, a błąd trafia do logu.
+- Inna metoda PayU: każde zamówienie PayU jest anulowane z danymi dostępowymi metody PayU, która je utworzyła.
+  Zamówienia sprzed wersji 1.1, które nie mają zapisanej tej metody, i zamówienia, których metodę usunięto, są
+  anulowane z danymi nowej metody; dla zamówienia z innego POS PayU powinno to odrzucić. Gdy PayU odrzuci anulowanie
+  albo metoda, która utworzyła zamówienie, nie jest już skonfigurowaną metodą PayU (niepełne ustawienia albo inna
+  bramka), to zamówienie nie jest anulowane, a błąd trafia do logu; pozostałe zamówienia są anulowane, a żądanie jest
+  oznaczane jako nieudane.
 - Metoda spoza PayU: anulowanie nie trafia do PayU. Stare zamówienie PayU zostaje otwarte, chyba że zostało anulowane
   przy zmianie metody (patrz wyżej); jeśli klient je opłaci,
   płatność pozostaje anulowana i dostaje ostrzeżenie `payment_completed_after_failure`.
 
-W obu przypadkach zwrot lub anulowanie trzeba zrobić w panelu PayU.
+Gdy anulowanie nie trafi do zamówienia, zwrot lub anulowanie trzeba zrobić w panelu PayU.
 
 Powiadomienia bez podpisu lub z błędnym podpisem dostają odpowiedź HTTP 400 i nie są zapisywane. Powiadomienia
 dotyczące nieznanych zamówień dostają HTTP 404. Gdy metoda płatności PayU nie jest skonfigurowana, endpoint odpowiada HTTP 503. Gdy API PayU jest niedostępne albo odrzuca dane dostępowe pluginu
@@ -331,6 +339,10 @@ Sylius oznacza płatność jako zwróconą od razu, zanim PayU potwierdzi zwrot.
 zwrotu zostaje oznaczone jako nieudane i zapisywany jest błąd w logu. Wtedy zwrot trzeba obsłużyć w panelu PayU.
 Sylius nie ponawia nieudanego żądania automatycznie, także gdy PayU było niedostępne (timeout, HTTP 5xx).
 
+Jeśli powiadomienie PayU zmieniło stan płatności po jej wczytaniu (np. zwrot zlecony w panelu PayU), zwrot kończy się
+wyjątkiem `Doctrine\ORM\OptimisticLockException` (HTTP 409 w API, strona błędu w panelu administracyjnym) i nic nie
+zostaje zapisane; odśwież stronę i sprawdź płatność ponownie.
+
 ### Anulowanie
 
 Gdy płatność PayU zostanie anulowana w Syliusie (np. razem z zamówieniem), plugin anuluje w PayU wszystkie
@@ -340,6 +352,15 @@ nie jest potem `CANCELED` (np. zostało już opłacone), żądanie anulowania je
 jest błąd w logu. Późniejsze powiadomienie COMPLETED zostaje zapisane jako ostrzeżenie, a płatność nie zostaje opłacona.
 Sylius nie ponawia nieudanego żądania anulowania automatycznie, także gdy PayU było niedostępne (timeout, HTTP 5xx);
 sprawdź wtedy zamówienie w panelu PayU.
+
+Jeśli powiadomienie PayU zmieniło stan płatności po jej wczytaniu (np. COMPLETED albo PENDING, które przenosi ją
+z `new` do `processing`), anulowanie kończy się wyjątkiem `Doctrine\ORM\OptimisticLockException` (HTTP 409 w API,
+strona błędu w panelu administracyjnym) i nic nie zostaje zapisane, więc np. opłacona płatność nie zostaje nadpisana
+jako anulowana; odśwież stronę i zdecyduj ponownie (np. zwróć płatność). Komenda `sylius:cancel-unpaid-orders`
+przerywa się na tym wyjątku; część zamówień bieżącej paczki anulowanych przed nim może być już zapisana, pozostałe
+(w tym zamówienie z konfliktem) nie, a następne uruchomienie je dokończy. Przed tym uruchomieniem chroni zamówienie dopiero
+opłacona płatność (COMPLETED): przy płatności tylko w stanie `processing` (PENDING) zamówienie zostaje
+w `awaiting_payment`, więc następne uruchomienie anuluje je razem z zamówieniem w PayU.
 
 ### Zwroty zlecone w panelu PayU
 

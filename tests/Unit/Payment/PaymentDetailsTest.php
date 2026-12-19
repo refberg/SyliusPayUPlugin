@@ -49,6 +49,20 @@ final class PaymentDetailsTest extends TestCase
         self::assertFalse($details->hasOpenOrders());
     }
 
+    public function test_order_keeps_the_code_of_the_method_that_created_it(): void
+    {
+        $payment = new Payment();
+        $payment->setDetails([PayUGateway::DETAILS_KEY => ['orders' => ['NOT_STRING' => ['method_code' => 7]]]]);
+        $details = PaymentDetails::of($payment);
+        $details->addOrder('WITH_CODE', 'ext-1', 1500, 'PLN', 'PAYU');
+        $details->addOrder('WITHOUT_CODE', 'ext-2', 1500, 'PLN');
+
+        self::assertSame('PAYU', $details->getOrderMethodCode('WITH_CODE'));
+        self::assertNull($details->getOrderMethodCode('WITHOUT_CODE'));
+        self::assertNull($details->getOrderMethodCode('NOT_STRING'));
+        self::assertNull($details->getOrderMethodCode('UNKNOWN'));
+    }
+
     public function test_warnings_are_deduplicated_by_type_and_order(): void
     {
         $details = PaymentDetails::of(new Payment());

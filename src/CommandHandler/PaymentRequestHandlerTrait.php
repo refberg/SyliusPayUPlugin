@@ -13,6 +13,7 @@ use Sylius\Component\Core\Model\PaymentInterface;
 use Sylius\Component\Payment\Model\PaymentMethodInterface;
 use Sylius\Component\Payment\Model\PaymentRequestInterface;
 use Sylius\Component\Payment\PaymentRequestTransitions;
+use Sylius\Component\Payment\Repository\PaymentMethodRepositoryInterface;
 use Sylius\Component\Payment\Repository\PaymentRequestRepositoryInterface;
 use function in_array;
 use function is_string;
@@ -77,6 +78,23 @@ trait PaymentRequestHandlerTrait
                 $this->transitionRequest($captureRequest, $transition);
             }
         }
+    }
+
+    /**
+     * The method that created the PayU order; orders saved without its code fall back to the given method.
+     *
+     * @param PaymentMethodRepositoryInterface<PaymentMethodInterface>|null $paymentMethodRepository
+     */
+    private function orderMethod(?PaymentMethodRepositoryInterface $paymentMethodRepository, PaymentDetails $details, string $orderId, PaymentMethodInterface $fallback): PaymentMethodInterface
+    {
+        $code = $details->getOrderMethodCode($orderId);
+        if (null === $code || $code === $fallback->getCode() || !$paymentMethodRepository instanceof PaymentMethodRepositoryInterface) {
+            return $fallback;
+        }
+
+        $method = $paymentMethodRepository->findOneBy(['code' => $code]);
+
+        return $method instanceof PaymentMethodInterface ? $method : $fallback;
     }
 
     // Refunds from Sylius use the payment's method, so it must be the PayU method that was paid.

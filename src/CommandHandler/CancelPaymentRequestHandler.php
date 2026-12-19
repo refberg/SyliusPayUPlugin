@@ -17,7 +17,9 @@ use Refberg\SyliusPayUPlugin\Payment\PaymentLockerInterface;
 use Sylius\Abstraction\StateMachine\StateMachineInterface;
 use Sylius\Bundle\PaymentBundle\Provider\PaymentRequestProviderInterface;
 use Sylius\Component\Payment\Model\PaymentInterface;
+use Sylius\Component\Payment\Model\PaymentMethodInterface;
 use Sylius\Component\Payment\Model\PaymentRequestInterface;
+use Sylius\Component\Payment\Repository\PaymentMethodRepositoryInterface;
 use function implode;
 use function sprintf;
 
@@ -31,6 +33,9 @@ final readonly class CancelPaymentRequestHandler
 {
     use PaymentRequestHandlerTrait;
 
+    /**
+     * @param PaymentMethodRepositoryInterface<PaymentMethodInterface>|null $paymentMethodRepository
+     */
     public function __construct(
         private PaymentRequestProviderInterface $paymentRequestProvider,
         private CredentialsResolverInterface $credentialsResolver,
@@ -38,6 +43,7 @@ final readonly class CancelPaymentRequestHandler
         private PaymentLockerInterface $paymentLocker,
         private StateMachineInterface $stateMachine,
         private LoggerInterface $logger = new NullLogger(),
+        private ?PaymentMethodRepositoryInterface $paymentMethodRepository = null,
     ) {
     }
 
@@ -50,8 +56,10 @@ final readonly class CancelPaymentRequestHandler
 
         $payment = self::corePayment($paymentRequest);
 
+        $method = $paymentRequest->getMethod();
+
         try {
-            $credentials = $this->credentialsResolver->resolve($paymentRequest->getMethod());
+            $credentials = $this->credentialsResolver->resolve($method);
         } catch (InvalidConfigurationException $exception) {
             $this->failRequest($paymentRequest, $exception->getMessage());
 
@@ -71,8 +79,10 @@ final readonly class CancelPaymentRequestHandler
         $errors = [];
         foreach ($details->getOpenOrderIds() as $orderId) {
             try {
-                $this->client->cancelOrder($credentials, $orderId);
-                $status = $this->client->retrieveOrder($credentials, $orderId)->status;
+                $orderMethod = $this->orderMethod($this->paymentMethodRepository, $details, $orderId, $method);
+                $orderCredentials = $orderMethod === $method ? $credentials : $this->credentialsResolver->resolve($orderMethod);
+                $this->client->cancelOrder($orderCredentials, $orderId);
+                $status = $this->client->retrieveOrder($orderCredentials, $orderId)->status;
                 if (PayUOrder::STATUS_CANCELED === $status) {
                     $details->recordOrderStatus($orderId, PayUOrder::STATUS_CANCELED);
                     $canceled[] = $orderId;
@@ -81,7 +91,7 @@ final readonly class CancelPaymentRequestHandler
                 }
 
                 $reason = sprintf('PayU order "%s" is "%s" after the cancel request.', $orderId, $status);
-            } catch (PayUException $exception) {
+            } catch (PayUException|InvalidConfigurationException $exception) {
                 $reason = $exception->getMessage();
             }
 

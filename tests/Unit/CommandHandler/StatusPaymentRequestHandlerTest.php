@@ -10,6 +10,7 @@ use Refberg\SyliusPayUPlugin\Api\Exception\PayUApiException;
 use Refberg\SyliusPayUPlugin\Command\StatusPaymentRequest;
 use Refberg\SyliusPayUPlugin\CommandHandler\StatusPaymentRequestHandler;
 use Refberg\SyliusPayUPlugin\Config\CredentialsResolver;
+use Refberg\SyliusPayUPlugin\Config\PayUCredentials;
 use Refberg\SyliusPayUPlugin\Payment\PaymentDetails;
 use Refberg\SyliusPayUPlugin\Payment\PaymentLockerInterface;
 use Refberg\SyliusPayUPlugin\Payment\PaymentStateApplierInterface;
@@ -20,8 +21,10 @@ use Sylius\Bundle\PayumBundle\Model\GatewayConfig;
 use Sylius\Component\Core\Model\Payment;
 use Sylius\Component\Core\Model\PaymentMethod;
 use Sylius\Component\Payment\Model\PaymentInterface;
+use Sylius\Component\Payment\Model\PaymentMethodInterface;
 use Sylius\Component\Payment\Model\PaymentRequest;
 use Sylius\Component\Payment\Model\PaymentRequestInterface;
+use Sylius\Component\Payment\Repository\PaymentMethodRepositoryInterface;
 use Sylius\Component\Payment\Repository\PaymentRequestRepositoryInterface;
 use Tests\Refberg\SyliusPayUPlugin\Support\FakePayU;
 use Tests\Refberg\SyliusPayUPlugin\Support\MemoryLogger;
@@ -139,6 +142,101 @@ final class StatusPaymentRequestHandlerTest extends TestCase
         self::assertSame(['payment_state' => PaymentInterface::STATE_NEW, 'order_id' => 'ORDER4', 'payu_status' => 'PENDING'], $statusRequest->getResponseData());
     }
 
+    public function test_each_open_order_is_checked_with_the_method_that_created_it_and_that_method_is_restored(): void
+    {
+        $paidMethod = self::payuMethod();
+        $method = self::payuMethod('PAYU2', '999999');
+        $payment = self::payment($method, []);
+        $details = PaymentDetails::of($payment);
+        $details->addOrder('ORDER1', '000000001-42-ORDER1', 1500, 'PLN', 'PAYU');
+        $details->addOrder('ORDER2', '000000001-42-ORDER2', 1500, 'PLN', 'PAYU2');
+        $details->save();
+        $statusRequest = self::request($payment, $method, PaymentRequestInterface::ACTION_STATUS, PaymentRequestInterface::STATE_NEW, null);
+        $paymentMethodRepository = $this->createMock(PaymentMethodRepositoryInterface::class);
+        $paymentMethodRepository->expects(self::once())->method('findOneBy')->with(['code' => 'PAYU'])->willReturn($paidMethod);
+        $checkedWithPosIds = [];
+        $synchronizer = self::createStub(PaymentSynchronizerInterface::class);
+        $synchronizer->method('synchronize')->willReturnCallback(static function (PaymentInterface $synchronized, string $orderId, PayUCredentials $credentials) use (&$checkedWithPosIds): string {
+            $checkedWithPosIds[$orderId] = $credentials->posId;
+
+            return 'ORDER1' === $orderId ? PaymentStateApplierInterface::RESULT_COMPLETED : PaymentStateApplierInterface::RESULT_UNCHANGED;
+        });
+
+        $this->invoke($statusRequest, [$statusRequest], $synchronizer, paymentMethodRepository: $paymentMethodRepository);
+
+        self::assertSame(['ORDER2' => '999999', 'ORDER1' => FakePayU::POS_ID], $checkedWithPosIds);
+        self::assertSame($paidMethod, $payment->getMethod());
+        self::assertSame([['type' => PaymentDetails::WARNING_PAYMENT_METHOD_CHANGED, 'order_id' => 'ORDER1']], PaymentDetails::of($payment)->warnings());
+        self::assertSame(PaymentRequestInterface::STATE_COMPLETED, $statusRequest->getState());
+    }
+
+    #[TestWith([null, true])]
+    #[TestWith(['PAYU', false])]
+    #[TestWith(['UNKNOWN', true])]
+    public function test_order_without_a_known_creating_method_is_checked_with_the_request_method(?string $methodCode, bool $withRepository): void
+    {
+        $method = self::payuMethod('PAYU2', '999999');
+        $payment = self::payment($method, []);
+        $details = PaymentDetails::of($payment);
+        $details->addOrder('ORDER1', '000000001-42-ORDER1', 1500, 'PLN', $methodCode);
+        $details->save();
+        $otherMethod = new PaymentMethod();
+        $otherMethod->setCode('BANK_TRANSFER');
+        $payment->setMethod($otherMethod);
+        $statusRequest = self::request($payment, $method, PaymentRequestInterface::ACTION_STATUS, PaymentRequestInterface::STATE_NEW, null);
+        $paymentMethodRepository = null;
+        if ($withRepository) {
+            $paymentMethodRepository = self::createStub(PaymentMethodRepositoryInterface::class);
+            $paymentMethodRepository->method('findOneBy')->willReturn(null);
+        }
+        $checkedWithPosIds = [];
+        $synchronizer = self::createStub(PaymentSynchronizerInterface::class);
+        $synchronizer->method('synchronize')->willReturnCallback(static function (PaymentInterface $synchronized, string $orderId, PayUCredentials $credentials) use (&$checkedWithPosIds): string {
+            $checkedWithPosIds[$orderId] = $credentials->posId;
+
+            return PaymentStateApplierInterface::RESULT_COMPLETED;
+        });
+
+        $this->invoke($statusRequest, [$statusRequest], $synchronizer, paymentMethodRepository: $paymentMethodRepository);
+
+        self::assertSame(['ORDER1' => '999999'], $checkedWithPosIds);
+        self::assertSame($method, $payment->getMethod());
+    }
+
+    public function test_open_order_of_an_unconfigured_method_is_skipped_and_the_other_orders_are_checked(): void
+    {
+        $unconfiguredMethod = self::payuMethod();
+        $unconfiguredMethod->getGatewayConfig()?->setConfig(['environment' => 'sandbox']);
+        $method = self::payuMethod('PAYU2', '999999');
+        $payment = self::payment($method, []);
+        $details = PaymentDetails::of($payment);
+        $details->addOrder('ORDER1', '000000001-42-ORDER1', 1500, 'PLN', 'PAYU2');
+        $details->addOrder('ORDER2', '000000001-42-ORDER2', 1500, 'PLN', 'PAYU');
+        $details->save();
+        $statusRequest = self::request($payment, $method, PaymentRequestInterface::ACTION_STATUS, PaymentRequestInterface::STATE_NEW, null);
+        $paymentMethodRepository = self::createStub(PaymentMethodRepositoryInterface::class);
+        $paymentMethodRepository->method('findOneBy')->willReturn($unconfiguredMethod);
+        $checkedOrderIds = [];
+        $synchronizer = self::createStub(PaymentSynchronizerInterface::class);
+        $synchronizer->method('synchronize')->willReturnCallback(static function (PaymentInterface $synchronized, string $orderId) use (&$checkedOrderIds): string {
+            $checkedOrderIds[] = $orderId;
+
+            return PaymentStateApplierInterface::RESULT_UNCHANGED;
+        });
+        $logger = new MemoryLogger();
+
+        $this->invoke($statusRequest, [$statusRequest], $synchronizer, $logger, paymentMethodRepository: $paymentMethodRepository);
+
+        self::assertSame(['ORDER1'], $checkedOrderIds);
+        self::assertSame([[
+            'level' => 'warning',
+            'message' => 'Skipped PayU order status check: the payment method that created the order is not usable.',
+            'context' => ['payment_id' => 42, 'payu_order_id' => 'ORDER2', 'reason' => 'Payment method "PAYU" is missing the PayU "posId" setting.'],
+        ]], $logger->records);
+        self::assertSame(PaymentRequestInterface::STATE_COMPLETED, $statusRequest->getState());
+        self::assertSame($method, $payment->getMethod());
+    }
+
     /**
      * @param list<PaymentRequestInterface> $requests
      */
@@ -158,8 +256,9 @@ final class StatusPaymentRequestHandlerTest extends TestCase
 
     /**
      * @param list<PaymentRequestInterface> $requests
+     * @param PaymentMethodRepositoryInterface<PaymentMethodInterface>|null $paymentMethodRepository
      */
-    private function invoke(PaymentRequestInterface $statusRequest, array $requests, PaymentSynchronizerInterface $synchronizer, MemoryLogger $logger = new MemoryLogger(), ?PaymentLockerInterface $locker = null): void
+    private function invoke(PaymentRequestInterface $statusRequest, array $requests, PaymentSynchronizerInterface $synchronizer, MemoryLogger $logger = new MemoryLogger(), ?PaymentLockerInterface $locker = null, ?PaymentMethodRepositoryInterface $paymentMethodRepository = null): void
     {
         $paymentRequestProvider = self::createStub(PaymentRequestProviderInterface::class);
         $paymentRequestProvider->method('provide')->willReturn($statusRequest);
@@ -177,24 +276,25 @@ final class StatusPaymentRequestHandlerTest extends TestCase
             new PaymentStateMachine(),
             $logger,
             $paymentRequestRepository,
+            $paymentMethodRepository,
         );
 
         $handler(new StatusPaymentRequest('3f2504e0-4f89-11d3-9a0c-0305e82c3301'));
     }
 
-    private static function payuMethod(): PaymentMethod
+    private static function payuMethod(string $code = 'PAYU', string $posId = FakePayU::POS_ID): PaymentMethod
     {
         $gatewayConfig = new GatewayConfig();
         $gatewayConfig->setFactoryName(PayUGateway::FACTORY_NAME);
         $gatewayConfig->setConfig([
             'environment' => 'sandbox',
-            'pos_id' => FakePayU::POS_ID,
+            'pos_id' => $posId,
             'second_key' => FakePayU::SECOND_KEY,
             'oauth_client_id' => FakePayU::CLIENT_ID,
             'oauth_client_secret' => FakePayU::CLIENT_SECRET,
         ]);
         $method = new PaymentMethod();
-        $method->setCode('PAYU');
+        $method->setCode($code);
         $method->setGatewayConfig($gatewayConfig);
 
         return $method;

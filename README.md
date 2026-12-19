@@ -290,18 +290,24 @@ not `NEW` locally at the switch (so the plugin did not ask PayU to cancel it) or
 or by a status check (the customer's return from PayU or the `status` payment request through the API) once
 the PayU API confirms the order is paid; the plugin sets the payment method back to the PayU method that was paid,
 records the `paid_with_previous_payment_method` warning and logs a warning. Refunds of that payment from Sylius
-therefore reach PayU.
+therefore reach PayU. The status check reads each PayU order with the credentials of the PayU method that created it
+(stored in the payment details since 1.1). Orders created before 1.1 and orders whose method was deleted are read
+with the method of the payment request. An order whose method is no longer a configured PayU method (incomplete
+settings or another gateway) is skipped with a warning in the log, and the other orders are still checked.
 
 A payment cancelled in Sylius before the old PayU order is paid still has the new method, so the cancellation may not
 reach that order:
 
-- Another PayU method: the cancellation is sent with the new method's credentials. For an order of another POS PayU
-  is expected to refuse it; the payment request then fails and an error is logged.
+- Another PayU method: each PayU order is cancelled with the credentials of the PayU method that created it. Orders
+  created before 1.1, which do not store that method, and orders whose method was deleted are cancelled with the new
+  method's credentials; for an order of another POS PayU is expected to refuse it. When PayU refuses it or the
+  method that created the order is no longer a configured PayU method (incomplete settings or another gateway), that
+  order is not cancelled and an error is logged, the other orders are still cancelled, and the payment request fails.
 - A method outside PayU: the cancellation is not sent to PayU. The old PayU order stays open unless it was cancelled
   at the method switch (see above); if the customer pays it,
   the payment stays cancelled and gets the `payment_completed_after_failure` warning.
 
-In both cases refund or cancel the order in the PayU panel.
+When the cancellation does not reach the order, refund or cancel it in the PayU panel.
 
 Notifications with a missing or invalid signature get HTTP 400 and are not stored. Notifications for unknown
 orders get HTTP 404. When the PayU payment method is not configured, the endpoint answers with HTTP 503. When the PayU API cannot be reached or rejects the plugin credentials (HTTP 401/403),
@@ -331,6 +337,10 @@ the refund payment request is marked as failed and an error is logged. The refun
 in the PayU panel. Sylius does not retry a failed request automatically, also when PayU was unavailable
 (timeout, HTTP 5xx).
 
+If a PayU notification changed the payment state after the payment was loaded (for example a refund made in
+the PayU panel), the refund fails with `Doctrine\ORM\OptimisticLockException` (HTTP 409 in the API, an error page in
+the admin panel) and nothing is saved; reload the page and check the payment again.
+
 ### Cancellation
 
 When a PayU payment is cancelled in Sylius (for example when the order is cancelled), the plugin cancels every
@@ -339,6 +349,15 @@ back, because PayU accepts the cancel of an already paid order too. If PayU refu
 `CANCELED` afterwards (for example it was already paid), the cancel payment request is marked as failed and an error
 is logged; the later COMPLETED notification is recorded as a warning and the payment is not completed. Sylius does not retry a failed
 cancel request automatically, also when PayU was unavailable (timeout, HTTP 5xx); check the order in the PayU panel.
+
+If a PayU notification changed the payment state after the payment was loaded (for example COMPLETED, or PENDING
+moving it from `new` to `processing`), the cancellation fails with `Doctrine\ORM\OptimisticLockException` (HTTP 409 in the
+API, an error page in the admin panel) and nothing is saved, so for example a paid payment is not overwritten as
+cancelled; reload the page and decide again (for example refund the payment). The `sylius:cancel-unpaid-orders` command
+stops on this exception; some orders of the current batch cancelled before it may already be saved, the others
+(including the conflicting order) are not, and the next run finishes them. Only a paid (COMPLETED) payment protects
+the order from that run: with a payment that is only `processing` (PENDING) the order stays in `awaiting_payment`,
+so the next run cancels it together with its PayU order.
 
 ### Refunds made in the PayU panel
 

@@ -21,8 +21,10 @@ use Sylius\Bundle\PayumBundle\Model\GatewayConfig;
 use Sylius\Component\Core\Model\Payment;
 use Sylius\Component\Core\Model\PaymentMethod;
 use Sylius\Component\Payment\Model\PaymentInterface;
+use Sylius\Component\Payment\Model\PaymentMethodInterface;
 use Sylius\Component\Payment\Model\PaymentRequest;
 use Sylius\Component\Payment\Model\PaymentRequestInterface;
+use Sylius\Component\Payment\Repository\PaymentMethodRepositoryInterface;
 use Tests\Refberg\SyliusPayUPlugin\Support\FakePayU;
 use Tests\Refberg\SyliusPayUPlugin\Support\MemoryLogger;
 use Tests\Refberg\SyliusPayUPlugin\Support\PaymentStateMachine;
@@ -104,13 +106,68 @@ final class CancelPaymentRequestHandlerTest extends TestCase
         self::assertSame(PayUOrder::STATUS_CANCELED, $details->getOrderStatus('ORDER1'));
     }
 
+    public function test_each_open_order_is_canceled_with_the_method_that_created_it(): void
+    {
+        $calls = [];
+        $client = self::createStub(PayUClientInterface::class);
+        $client->method('cancelOrder')->willReturnCallback(static function (PayUCredentials $credentials, string $orderId) use (&$calls): void {
+            $calls[] = ['cancel', $orderId, $credentials->posId];
+        });
+        $client->method('retrieveOrder')->willReturnCallback(static function (PayUCredentials $credentials, string $orderId) use (&$calls): PayUOrder {
+            $calls[] = ['retrieve', $orderId, $credentials->posId];
+
+            return self::order($orderId, PayUOrder::STATUS_CANCELED);
+        });
+        $paymentMethodRepository = $this->createMock(PaymentMethodRepositoryInterface::class);
+        $paymentMethodRepository->expects(self::once())->method('findOneBy')->with(['code' => 'PAYU2'])->willReturn(self::payuMethod('PAYU2', '999999'));
+
+        [, $request] = $this->handle($client, ['ORDER1', 'ORDER2'], orderMethodCodes: ['ORDER1' => 'PAYU2', 'ORDER2' => 'PAYU'], paymentMethodRepository: $paymentMethodRepository);
+
+        self::assertSame([
+            ['cancel', 'ORDER2', FakePayU::POS_ID],
+            ['retrieve', 'ORDER2', FakePayU::POS_ID],
+            ['cancel', 'ORDER1', '999999'],
+            ['retrieve', 'ORDER1', '999999'],
+        ], $calls);
+        self::assertSame(['canceled_order_ids' => ['ORDER2', 'ORDER1']], $request->getResponseData());
+    }
+
+    public function test_unconfigured_method_of_one_order_does_not_stop_canceling_the_others(): void
+    {
+        $client = $this->createMock(PayUClientInterface::class);
+        $client->expects(self::once())->method('cancelOrder')->with(self::anything(), 'ORDER2');
+        $client->method('retrieveOrder')->willReturnCallback(static fn (PayUCredentials $credentials, string $orderId): PayUOrder => self::order($orderId, PayUOrder::STATUS_CANCELED));
+        $unconfiguredMethod = self::payuMethod('PAYU2', '999999');
+        $unconfiguredMethod->getGatewayConfig()?->setConfig(['environment' => 'sandbox']);
+        $paymentMethodRepository = self::createStub(PaymentMethodRepositoryInterface::class);
+        $paymentMethodRepository->method('findOneBy')->willReturn($unconfiguredMethod);
+        $logger = new MemoryLogger();
+
+        [$payment, $request] = $this->handle($client, ['ORDER1', 'ORDER2'], $logger, orderMethodCodes: ['ORDER1' => 'PAYU2'], paymentMethodRepository: $paymentMethodRepository);
+
+        self::assertSame(PaymentRequestInterface::STATE_FAILED, $request->getState());
+        self::assertSame(['error' => 'Payment method "PAYU2" is missing the PayU "posId" setting.'], $request->getResponseData());
+        $details = PaymentDetails::of($payment);
+        self::assertSame(PayUOrder::STATUS_NEW, $details->getOrderStatus('ORDER1'));
+        self::assertSame(PayUOrder::STATUS_CANCELED, $details->getOrderStatus('ORDER2'));
+        self::assertSame(['payment_id' => 42, 'payu_order_id' => 'ORDER1', 'reason' => 'Payment method "PAYU2" is missing the PayU "posId" setting.'], $logger->records[0]['context'] ?? null);
+    }
+
     /**
      * @param list<string> $orderIds
+     * @param array<string, string> $orderMethodCodes
+     * @param PaymentMethodRepositoryInterface<PaymentMethodInterface>|null $paymentMethodRepository
      *
      * @return array{Payment, PaymentRequestInterface}
      */
-    private function handle(PayUClientInterface $client, array $orderIds, MemoryLogger $logger = new MemoryLogger(), ?PaymentLockerInterface $locker = null): array
-    {
+    private function handle(
+        PayUClientInterface $client,
+        array $orderIds,
+        MemoryLogger $logger = new MemoryLogger(),
+        ?PaymentLockerInterface $locker = null,
+        array $orderMethodCodes = [],
+        ?PaymentMethodRepositoryInterface $paymentMethodRepository = null,
+    ): array {
         $method = self::payuMethod();
         $payment = new class() extends Payment {
             public function getId(): int
@@ -122,7 +179,7 @@ final class CancelPaymentRequestHandlerTest extends TestCase
         $payment->setState(PaymentInterface::STATE_CANCELLED);
         $details = PaymentDetails::of($payment);
         foreach ($orderIds as $orderId) {
-            $details->addOrder($orderId, '000000001-42-' . $orderId, 1500, 'PLN');
+            $details->addOrder($orderId, '000000001-42-' . $orderId, 1500, 'PLN', $orderMethodCodes[$orderId] ?? null);
         }
         $details->save();
 
@@ -139,6 +196,7 @@ final class CancelPaymentRequestHandlerTest extends TestCase
             $locker ?? self::createStub(PaymentLockerInterface::class),
             new PaymentStateMachine(),
             $logger,
+            $paymentMethodRepository,
         );
 
         $handler(new CancelPaymentRequest('3f2504e0-4f89-11d3-9a0c-0305e82c3301'));
@@ -151,19 +209,19 @@ final class CancelPaymentRequestHandlerTest extends TestCase
         return new PayUOrder($orderId, '000000001-42-' . $orderId, $status, 1500, 'PLN', FakePayU::POS_ID);
     }
 
-    private static function payuMethod(): PaymentMethod
+    private static function payuMethod(string $code = 'PAYU', string $posId = FakePayU::POS_ID): PaymentMethod
     {
         $gatewayConfig = new GatewayConfig();
         $gatewayConfig->setFactoryName(PayUGateway::FACTORY_NAME);
         $gatewayConfig->setConfig([
             'environment' => 'sandbox',
-            'pos_id' => FakePayU::POS_ID,
+            'pos_id' => $posId,
             'second_key' => FakePayU::SECOND_KEY,
             'oauth_client_id' => FakePayU::CLIENT_ID,
             'oauth_client_secret' => FakePayU::CLIENT_SECRET,
         ]);
         $method = new PaymentMethod();
-        $method->setCode('PAYU');
+        $method->setCode($code);
         $method->setGatewayConfig($gatewayConfig);
 
         return $method;
