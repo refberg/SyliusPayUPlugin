@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tests\Refberg\SyliusPayUPlugin\Integration;
 
 use Doctrine\ORM\OptimisticLockException;
+use Refberg\SyliusPayUPlugin\Api\Model\RefundCreated;
 use Refberg\SyliusPayUPlugin\Payment\PaymentDetails;
 use Sylius\Abstraction\StateMachine\StateMachineInterface;
 use Sylius\Component\Core\Model\Payment;
@@ -105,8 +106,12 @@ final class CancelAndExternalRefundTest extends IntegrationTestCase
     public function test_refund_in_sylius_racing_a_panel_refund_notification_does_not_overwrite_the_payment(): void
     {
         $payment = $this->paidPayment();
+        $orderId = $this->payu->lastOrderId();
         $stale = $this->reloadPayment($payment);
-        $this->storeInAnotherProcess($stale, PaymentInterface::STATE_REFUNDED);
+        $refundId = $this->payu->createPanelRefund($orderId, 1500);
+        $this->payu->setRefundStatus($refundId, 'FINALIZED');
+        // Only the narrow window: the notification is stored after the listener looked for an existing refund request.
+        $this->storeInAnotherProcess($stale, PaymentInterface::STATE_REFUNDED, externalRefundId: $refundId);
 
         try {
             $this->applyStaleTransition($stale, PaymentTransitions::TRANSITION_REFUND);
@@ -116,6 +121,7 @@ final class CancelAndExternalRefundTest extends IntegrationTestCase
 
         self::assertSame(PaymentInterface::STATE_REFUNDED, $this->storedState($stale));
         self::assertSame([], $this->payu->requests('POST', '#/refunds$#'));
+        // The refund request a real notification completes is not recreated here: none may come from the stale transition.
         self::assertSame([], $this->paymentRequests(PaymentRequestInterface::ACTION_REFUND));
     }
 
@@ -232,7 +238,7 @@ final class CancelAndExternalRefundTest extends IntegrationTestCase
     /**
      * Writes the payment the way a concurrent notification would, behind the back of the entity manager.
      */
-    private function storeInAnotherProcess(PaymentInterface $stale, string $state, ?string $completedOrderId = null): void
+    private function storeInAnotherProcess(PaymentInterface $stale, string $state, ?string $completedOrderId = null, ?string $externalRefundId = null): void
     {
         $stored = new Payment();
         $stored->setDetails($stale->getDetails());
@@ -240,6 +246,11 @@ final class CancelAndExternalRefundTest extends IntegrationTestCase
             $details = PaymentDetails::of($stored);
             $details->recordOrderStatus($completedOrderId, 'COMPLETED');
             $details->setCompletedOrderId($completedOrderId);
+            $details->save();
+        }
+        if (null !== $externalRefundId) {
+            $details = PaymentDetails::of($stored);
+            $details->recordExternalRefund($externalRefundId, RefundCreated::STATUS_FINALIZED, (int) $stale->getAmount(), (string) $stale->getCurrencyCode());
             $details->save();
         }
 

@@ -339,9 +339,10 @@ Sylius oznacza płatność jako zwróconą od razu, zanim PayU potwierdzi zwrot.
 zwrotu zostaje oznaczone jako nieudane i zapisywany jest błąd w logu. Wtedy zwrot trzeba obsłużyć w panelu PayU.
 Sylius nie ponawia nieudanego żądania automatycznie, także gdy PayU było niedostępne (timeout, HTTP 5xx).
 
-Jeśli powiadomienie PayU zmieniło stan płatności po jej wczytaniu (np. zwrot zlecony w panelu PayU), zwrot kończy się
-wyjątkiem `Doctrine\ORM\OptimisticLockException` (HTTP 409 w API, strona błędu w panelu administracyjnym) i nic nie
-zostaje zapisane; odśwież stronę i sprawdź płatność ponownie.
+Jeśli powiadomienie PayU zmieniło stan płatności po jej wczytaniu (np. pełny zwrot zlecony w panelu PayU), stan
+zapisany przez powiadomienie zostaje: zwrot albo kończy się bez wywołania PayU, bo powiadomienie już zapisało zwrot,
+albo kończy się wyjątkiem `Doctrine\ORM\OptimisticLockException` (HTTP 409 w API, strona błędu w panelu
+administracyjnym) bez zapisu czegokolwiek; odśwież stronę i sprawdź płatność ponownie.
 
 ### Anulowanie
 
