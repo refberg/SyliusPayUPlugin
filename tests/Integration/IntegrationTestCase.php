@@ -90,7 +90,8 @@ abstract class IntegrationTestCase extends WebTestCase
         $channel->addLocale($locale);
         $channel->setTaxCalculationStrategy('order_items_based');
 
-        $method = $this->createPayUMethod(self::METHOD_CODE, FakePayU::POS_ID, FakePayU::SECOND_KEY);
+        $credentials = $this->payuCredentials();
+        $method = $this->createPayUMethod(self::METHOD_CODE, $credentials['pos_id'], $credentials['second_key']);
         $method->addChannel($channel);
 
         $customer = $this->factory('customer')->createNew();

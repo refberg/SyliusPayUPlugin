@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.1.0 (2026-12-21)
+
 ### Added
 
 - Support for applications without the Sylius shop (`SyliusShopBundle`) or the admin panel (`SyliusAdminBundle`, `SyliusTwigHooksBundle`). Without the shop, the application must import the payment notification route `@SyliusPaymentBundle/Resources/config/routing/integrations/sylius.yaml`.
@@ -17,7 +19,7 @@
 - New optional last constructor arguments: `PaymentStateApplier` (`CredentialsResolverInterface`), `NotifyPaymentRequestHandler` and `StatusPaymentRequestHandler` (`PaymentRequestRepositoryInterface`), `PaymentSynchronizer` (`PayURefundReaderInterface`; without it no refund notification is accepted), `PaymentTransitionListener` (`EntityManagerInterface`; without it the stored payment state is not checked), `StatusPaymentRequestHandler` and `CancelPaymentRequestHandler` (`PaymentMethodRepositoryInterface`; without it every PayU order is checked and cancelled with the method of the payment request).
 - `PaymentDetails::addOrder()` has a new optional last argument `?string $methodCode`, stored as `method_code` of the PayU order and read by `PaymentDetails::getOrderMethodCode()`.
 - Requires `sylius/sylius` 2.2.15+ or 2.3.5+, the first versions with the fixes for the Sylius security advisories GHSA-qf53-r587-295p, GHSA-vhpc-rcxq-vfgr and GHSA-fpgw-g9hj-m43q of 2026-11-18 and GHSA-rqvj-fxpc-7jc4 of 2026-12-17 (Composer refuses to install the vulnerable versions).
-- Conflicts with `api-platform/symfony` 5.1+. With API Platform 5.1.0 (released 2026-12-19) and Sylius 2.3.5, the `ApiPlatform\Metadata\UriVariablesFromIriInterface` alias points to the Sylius `IriConverter`, which does not implement that interface, so the service container is invalid (`lint:container` fails). The conflict will be removed once Sylius ships a fix.
+- Conflicts with `api-platform/metadata` 5.1+, which every API Platform 5.1 component requires: API Platform 5.1 (released 2026-12-19) is not supported yet. With Sylius 2.3.5 the `ApiPlatform\Metadata\UriVariablesFromIriInterface` alias of API Platform 5.1 points to the Sylius `IriConverter`, which does not implement that interface, and with Sylius 2.3.6 a mix of `api-platform/metadata` 5.1 with `api-platform/symfony` 5.0 makes the alias point to a class that does not implement it; in both cases the service container is invalid (`lint:container` fails).
 
 ### Deprecated
 
