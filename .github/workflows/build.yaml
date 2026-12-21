@@ -90,20 +90,28 @@ jobs:
 
         env:
             SYMFONY_REQUIRE: ${{ matrix.symfony }}
+            COMPOSER_POLICY_ADVISORIES_BLOCK: ${{ matrix.insecure && 'false' || '' }}
 
         strategy:
             fail-fast: false
             matrix:
                 include:
                     - php: "8.2"
-                      sylius: "2.2.15"
+                      sylius: "2.2.12"
                       symfony: "6.4.*"
                       require: "doctrine/orm:~2.20.0 doctrine/dbal:~3.10.0 sylius/resource-bundle:~1.12.0 psr/log:~3.0.0 symfony/http-client-contracts:~3.4.4"
                       require-dev: "phpunit/phpunit:~11.5.0"
                       label: "lowest"
+                      insecure: true
                     - php: "8.4"
                       sylius: "~2.2.15"
                       symfony: "7.4.*"
+                    - php: "8.3"
+                      sylius: "2.3.2"
+                      symfony: "6.4.*"
+                      require-dev: "phpunit/phpunit:~11.5.0"
+                      label: "lowest 2.3"
+                      insecure: true
                     - php: "8.3"
                       sylius: "2.3.5"
                       symfony: "6.4.*"
@@ -157,6 +165,7 @@ jobs:
 
             -
                 name: Check for known vulnerabilities
+                if: ${{ !matrix.insecure }}
                 run: composer audit --locked --abandoned=report
 
             -
