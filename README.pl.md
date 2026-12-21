@@ -31,10 +31,16 @@ Poza zakresem: zapisane karty, płatności cykliczne, osadzony formularz karty, 
 
 ## Wymagania
 
-| Sylius  | PHP     | Symfony                                 |
-|---------|---------|-----------------------------------------|
-| 2.2.15+ | 8.2–8.4 | 6.4, 7.4                                |
-| 2.3.5+  | 8.3–8.5 | 6.4, 7.4, 8.x (8.x wymaga PHP 8.4+)     |
+| Sylius | PHP     | Symfony                                 |
+|--------|---------|-----------------------------------------|
+| 2.2+   | 8.2–8.4 | 6.4, 7.4                                |
+| 2.3+   | 8.3–8.5 | 6.4, 7.4, 8.x (8.x wymaga PHP 8.4+)     |
+
+Plugin działa z Syliusem 2.2.0 i nowszym. Używaj najnowszego wydania 2.2.x lub 2.3.x: starsze wydania mają znane
+podatności (Composer odmawia ich instalacji, jeśli nie wyłączysz blokady bezpieczeństwa), a przed 2.2.12 / 2.3.2
+błąd Syliusa sprawia, że trzecia próba płatności po anulowanym zamówieniu PayU kończy się błędem HTTP 500. Sylius przed
+2.2.10 nie deklaruje konfliktu z `doctrine/orm` 3.7+, z którym anulowanie żądania płatności kończy się błędem, więc
+z Syliusem 2.2.0–2.2.9 zostań przy `doctrine/orm` poniżej 3.7.
 
 API Platform 5.1 nie jest jeszcze obsługiwane: z Syliusem 2.3.5 alias API Platform
 `ApiPlatform\Metadata\UriVariablesFromIriInterface` wskazuje klasę Syliusa, która nie implementuje tego interfejsu,

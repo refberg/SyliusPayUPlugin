@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Requires `sylius/sylius` 2.2.0+ again (1.1.0 required 2.2.15+ or 2.3.5+).
+
 ## 1.1.0 (2026-12-21)
 
 ### Added

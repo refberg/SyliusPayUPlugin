@@ -100,14 +100,25 @@ final class ApiPaymentFlowTest extends IntegrationTestCase
     public function test_refund_action_is_not_available_to_shop_api_clients(): void
     {
         $payment = $this->createPlacedOrder();
+        $this->postPaymentRequest(['paymentId' => $payment->getId(), 'paymentMethodCode' => self::METHOD_CODE, 'payload' => ['continue_url' => 'https://app.example/payment/return']]);
+        $this->payu->setOrderStatus($this->payu->lastOrderId(), 'COMPLETED');
+        $this->postPaymentRequest(['paymentId' => $payment->getId(), 'paymentMethodCode' => self::METHOD_CODE, 'action' => 'status']);
+        self::assertSame('completed', $this->reloadPayment($payment)->getState());
 
-        $this->postPaymentRequest([
+        $refund = $this->postPaymentRequest([
             'paymentId' => $payment->getId(),
             'paymentMethodCode' => self::METHOD_CODE,
             'action' => 'refund',
         ]);
 
-        self::assertSame(Response::HTTP_UNPROCESSABLE_ENTITY, $this->client->getResponse()->getStatusCode());
+        if (self::syliusVersionIsAtLeast('2.2.9')) {
+            self::assertSame(Response::HTTP_UNPROCESSABLE_ENTITY, $this->client->getResponse()->getStatusCode());
+        } else {
+            // Sylius before 2.2.9 accepts the refund action from the shop API (CVE-2026-100869); the plugin handler must reject it.
+            self::assertSame(Response::HTTP_CREATED, $this->client->getResponse()->getStatusCode());
+            self::assertSame(PaymentRequestInterface::STATE_FAILED, $refund['state']);
+            self::assertSame('Payment in state "completed" cannot be refunded.', self::at($refund, 'responseData', 'error'));
+        }
         self::assertSame([], $this->payu->requests('POST', '#/refunds$#'));
     }
 }

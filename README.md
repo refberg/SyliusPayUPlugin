@@ -31,10 +31,16 @@ Out of scope: saved cards, recurring payments, embedded card form, partial refun
 
 ## Requirements
 
-| Sylius  | PHP     | Symfony                          |
-|---------|---------|----------------------------------|
-| 2.2.15+ | 8.2–8.4 | 6.4, 7.4                          |
-| 2.3.5+  | 8.3–8.5 | 6.4, 7.4, 8.x (8.x needs PHP 8.4+) |
+| Sylius | PHP     | Symfony                          |
+|--------|---------|----------------------------------|
+| 2.2+   | 8.2–8.4 | 6.4, 7.4                          |
+| 2.3+   | 8.3–8.5 | 6.4, 7.4, 8.x (8.x needs PHP 8.4+) |
+
+The plugin works with Sylius 2.2.0 and later. Use the latest 2.2.x or 2.3.x release: older releases have known security
+vulnerabilities (Composer refuses to install them unless you disable its security blocking), and before 2.2.12 / 2.3.2
+a Sylius bug makes the third payment attempt after a cancelled PayU order fail with HTTP 500. Sylius before 2.2.10 does
+not declare a conflict with `doctrine/orm` 3.7+, which breaks cancelling a payment request, so with Sylius 2.2.0–2.2.9
+keep `doctrine/orm` below 3.7.
 
 API Platform 5.1 is not supported yet: with Sylius 2.3.5, the API Platform alias
 `ApiPlatform\Metadata\UriVariablesFromIriInterface` points to a Sylius class that does not implement that interface,
