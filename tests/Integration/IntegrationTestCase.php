@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Tests\Refberg\SyliusPayUPlugin\Integration;
 
-use Composer\InstalledVersions;
 use DateTime;
 use Doctrine\Common\DataFixtures\Purger\ORMPurger;
 use Doctrine\ORM\EntityManagerInterface;
@@ -32,9 +31,7 @@ use Tests\Refberg\SyliusPayUPlugin\Support\FakePayU;
 use function is_array;
 use function json_decode;
 use function json_encode;
-use function str_starts_with;
 use function strtolower;
-use function version_compare;
 use const JSON_THROW_ON_ERROR;
 
 /**
@@ -62,14 +59,6 @@ abstract class IntegrationTestCase extends WebTestCase
         $connection->executeStatement('SET FOREIGN_KEY_CHECKS = 0');
         (new ORMPurger($this->em()))->purge();
         $connection->executeStatement('SET FOREIGN_KEY_CHECKS = 1');
-    }
-
-    protected static function syliusVersionIsAtLeast(string $version): bool
-    {
-        $installed = InstalledVersions::getVersion('sylius/sylius');
-
-        // Unknown or branch versions (dev-main) are treated as the newest release.
-        return null === $installed || str_starts_with($installed, 'dev-') || version_compare($installed, $version, '>=');
     }
 
     protected function em(): EntityManagerInterface

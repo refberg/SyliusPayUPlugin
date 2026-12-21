@@ -483,10 +483,6 @@ final class ShopPaymentFlowTest extends IntegrationTestCase
 
     public function test_paying_again_after_payu_canceled_the_order_creates_a_new_payu_order(): void
     {
-        if (!self::syliusVersionIsAtLeast('2.2.12') || (self::syliusVersionIsAtLeast('2.3.0') && !self::syliusVersionIsAtLeast('2.3.2'))) {
-            self::markTestSkipped('Sylius before 2.2.12 and 2.3.2 fails the third payment attempt with a NonUniqueResultException.');
-        }
-
         $payment = $this->createPlacedOrder();
         $this->payInShop();
         $firstOrderId = $this->payu->lastOrderId();

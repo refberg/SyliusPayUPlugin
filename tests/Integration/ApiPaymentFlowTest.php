@@ -111,14 +111,8 @@ final class ApiPaymentFlowTest extends IntegrationTestCase
             'action' => 'refund',
         ]);
 
-        if (self::syliusVersionIsAtLeast('2.2.9')) {
-            self::assertSame(Response::HTTP_UNPROCESSABLE_ENTITY, $this->client->getResponse()->getStatusCode());
-        } else {
-            // Sylius before 2.2.9 accepts the refund action from the shop API (CVE-2026-100869); the plugin handler must reject it.
-            self::assertSame(Response::HTTP_CREATED, $this->client->getResponse()->getStatusCode());
-            self::assertSame(PaymentRequestInterface::STATE_FAILED, $refund['state']);
-            self::assertSame('Payment in state "completed" cannot be refunded.', self::at($refund, 'responseData', 'error'));
-        }
+        self::assertSame(Response::HTTP_UNPROCESSABLE_ENTITY, $this->client->getResponse()->getStatusCode());
+        self::assertSame('The "refund" action is not allowed from the shop.', self::at($refund, 'detail'));
         self::assertSame([], $this->payu->requests('POST', '#/refunds$#'));
     }
 }
