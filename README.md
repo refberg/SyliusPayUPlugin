@@ -274,6 +274,10 @@ recorded as `duplicate_payment` and needs a manual refund. If the payment amount
 order was created, or PayU returns an error while the plugin verifies the paid order, only an error is logged; such an
 order needs a manual refund too. An error is also logged when the cancellation fails, is not confirmed or was not
 attempted; it is not repeated, so check those orders in the PayU panel.
+There is one exception to both rules: when the encryption of payment data is disabled in Sylius, the other order was
+created with another payment method and it is still `NEW` in the payment details (for example because its status could
+not be read or it was not checked), restoring the paid method may send a cancel request for that order (again), even if
+it has been paid. In the PayU sandbox such a request did not change or refund a paid order.
 
 While the payment is `processing`, Sylius does not let the customer change its payment method in the shop or through
 the API: the shop order page shows no payment method choice, **Pay** leads to the thank-you page, and

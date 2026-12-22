@@ -274,6 +274,10 @@ zostaje zapisane jako `duplicate_payment` i wymaga ręcznego zwrotu. Jeśli kwot
 utworzenia tego zamówienia albo PayU zwróci błąd, gdy plugin weryfikuje opłacone zamówienie, powstaje tylko błąd
 w logu; takie zamówienie też wymaga ręcznego zwrotu. Błąd trafia do logu także wtedy, gdy anulowanie się nie uda,
 nie zostanie potwierdzone albo nie było próbowane; plugin go nie powtarza, więc sprawdź te zamówienia w panelu PayU.
+Od obu tych zasad jest jeden wyjątek: gdy szyfrowanie danych płatności w Syliusie jest wyłączone, pozostałe zamówienie
+powstało inną metodą płatności, a w szczegółach płatności nadal ma status `NEW` (np. nie udało się odczytać jego statusu
+albo nie zostało sprawdzone), przywrócenie opłaconej metody może wysłać żądanie anulowania tego zamówienia (ponownie),
+nawet jeśli zostało opłacone. W sandboxie PayU takie żądanie nie zmieniło ani nie zwróciło opłaconego zamówienia.
 
 Dopóki płatność ma stan `processing`, Sylius nie pozwala klientowi zmienić jej metody w sklepie ani przez API:
 strona zamówienia w sklepie nie pokazuje wyboru metody płatności, **Zapłać** prowadzi na stronę podziękowania,
