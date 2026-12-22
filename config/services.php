@@ -167,6 +167,7 @@ return static function (ContainerConfigurator $container): void {
             service('logger')->ignoreOnInvalid(),
             service('sylius.repository.payment_request'),
             service('sylius.repository.payment_method'),
+            service(PayUClientInterface::class),
         ])
         ->tag('messenger.message_handler', ['bus' => 'sylius.payment_request.command_bus'])
         ->tag('monolog.logger', ['channel' => 'payu']);
@@ -180,6 +181,8 @@ return static function (ContainerConfigurator $container): void {
             service('sylius_abstraction.state_machine'),
             service('logger')->ignoreOnInvalid(),
             service('sylius.repository.payment_request'),
+            service('sylius.repository.payment_method'),
+            service(PayUClientInterface::class),
         ])
         ->tag('messenger.message_handler', ['bus' => 'sylius.payment_request.command_bus'])
         ->tag('monolog.logger', ['channel' => 'payu']);

@@ -6,8 +6,14 @@ namespace Refberg\SyliusPayUPlugin\CommandHandler;
 
 use LogicException;
 use Psr\Log\LoggerInterface;
+use Refberg\SyliusPayUPlugin\Api\Exception\PayUException;
+use Refberg\SyliusPayUPlugin\Api\Exception\PayUTransportException;
 use Refberg\SyliusPayUPlugin\Api\Model\PayUOrder;
+use Refberg\SyliusPayUPlugin\Api\PayUClientInterface;
+use Refberg\SyliusPayUPlugin\Config\CredentialsResolverInterface;
+use Refberg\SyliusPayUPlugin\Config\InvalidConfigurationException;
 use Refberg\SyliusPayUPlugin\Payment\PaymentDetails;
+use Refberg\SyliusPayUPlugin\Payment\PaymentSynchronizerInterface;
 use Sylius\Abstraction\StateMachine\StateMachineInterface;
 use Sylius\Component\Core\Model\PaymentInterface;
 use Sylius\Component\Payment\Model\PaymentMethodInterface;
@@ -15,8 +21,11 @@ use Sylius\Component\Payment\Model\PaymentRequestInterface;
 use Sylius\Component\Payment\PaymentRequestTransitions;
 use Sylius\Component\Payment\Repository\PaymentMethodRepositoryInterface;
 use Sylius\Component\Payment\Repository\PaymentRequestRepositoryInterface;
+use function array_shift;
+use function array_slice;
 use function in_array;
 use function is_string;
+use function sprintf;
 
 /**
  * @property StateMachineInterface $stateMachine
@@ -116,6 +125,73 @@ trait PaymentRequestHandlerTrait
             'payu_order_id' => $orderId,
             'switched_to_method' => $previousMethod?->getCode(),
         ]);
+    }
+
+    /**
+     * CaptureCancelledListener cannot be relied on for these orders: what it can read depends on the Sylius encryption settings and on the order in which entities are loaded.
+     *
+     * @param PaymentMethodRepositoryInterface<PaymentMethodInterface>|null $paymentMethodRepository
+     */
+    private function cancelOtherOrders(PaymentSynchronizerInterface $synchronizer, ?PayUClientInterface $client, CredentialsResolverInterface $credentialsResolver, ?PaymentMethodRepositoryInterface $paymentMethodRepository, PaymentInterface $payment, PaymentMethodInterface $fallback): void
+    {
+        if (!$client instanceof PayUClientInterface) {
+            return;
+        }
+
+        $uncheckedOrderIds = PaymentDetails::of($payment)->getOpenOrderIds();
+        foreach (array_slice($uncheckedOrderIds, 0, 3) as $orderId) {
+            array_shift($uncheckedOrderIds);
+            $status = null;
+            $reason = null;
+            $unreachable = false;
+
+            try {
+                $credentials = $credentialsResolver->resolve($this->orderMethod($paymentMethodRepository, PaymentDetails::of($payment), $orderId, $fallback));
+                $status = $client->retrieveOrder($credentials, $orderId)->status;
+                if (!PayUOrder::isFinalStatus($status)) {
+                    $client->cancelOrder($credentials, $orderId);
+                    $status = $client->retrieveOrder($credentials, $orderId)->status;
+                }
+
+                if (PayUOrder::STATUS_COMPLETED === $status) {
+                    $synchronizer->synchronize($payment, $orderId, $credentials);
+                } elseif (PayUOrder::STATUS_CANCELED !== $status) {
+                    $reason = sprintf('PayU order "%s" is "%s" after the cancel request.', $orderId, $status);
+                }
+            } catch (PayUException|InvalidConfigurationException $exception) {
+                $reason = $exception->getMessage();
+                $unreachable = $exception instanceof PayUTransportException;
+            }
+
+            if (null !== $status) {
+                $details = PaymentDetails::of($payment);
+                $details->recordOrderStatus($orderId, $status);
+                $details->save();
+            }
+            if (null === $reason) {
+                continue;
+            }
+
+            $message = PayUOrder::STATUS_COMPLETED === $status
+                ? 'Another PayU order of a paid payment is paid too, but it could not be verified; refund it manually in the PayU panel.'
+                : 'Could not cancel another PayU order of a paid payment; check it in the PayU panel.';
+            $this->logger->error($message, [
+                'payment_id' => $payment->getId(),
+                'payu_order_id' => $orderId,
+                'payu_status' => $status,
+                'reason' => $reason,
+            ]);
+            if ($unreachable) {
+                break;
+            }
+        }
+
+        if ([] !== $uncheckedOrderIds) {
+            $this->logger->error('Other open PayU orders of a paid payment were not checked; check them in the PayU panel.', [
+                'payment_id' => $payment->getId(),
+                'payu_order_ids' => $uncheckedOrderIds,
+            ]);
+        }
     }
 
     private static function corePayment(PaymentRequestInterface $paymentRequest): PaymentInterface

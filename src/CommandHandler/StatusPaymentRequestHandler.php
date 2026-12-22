@@ -7,6 +7,7 @@ namespace Refberg\SyliusPayUPlugin\CommandHandler;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use Refberg\SyliusPayUPlugin\Api\Exception\PayUException;
+use Refberg\SyliusPayUPlugin\Api\PayUClientInterface;
 use Refberg\SyliusPayUPlugin\Command\StatusPaymentRequest;
 use Refberg\SyliusPayUPlugin\Config\CredentialsResolverInterface;
 use Refberg\SyliusPayUPlugin\Config\InvalidConfigurationException;
@@ -45,6 +46,7 @@ final readonly class StatusPaymentRequestHandler
         private LoggerInterface $logger = new NullLogger(),
         private ?PaymentRequestRepositoryInterface $paymentRequestRepository = null,
         private ?PaymentMethodRepositoryInterface $paymentMethodRepository = null,
+        private ?PayUClientInterface $client = null,
     ) {
     }
 
@@ -86,6 +88,7 @@ final readonly class StatusPaymentRequestHandler
             ]);
             $this->failRequest($paymentRequest, $exception->getMessage());
             if (null !== $paid) {
+                $this->cancelOtherOrders($this->synchronizer, $this->client, $this->credentialsResolver, $this->paymentMethodRepository, $payment, $paymentRequest->getMethod());
                 $this->saveRequestAndRestorePaidMethod($paymentRequest, $payment, ...$paid);
             }
 
@@ -101,6 +104,7 @@ final readonly class StatusPaymentRequestHandler
             'payu_status' => null !== $currentOrderId ? $details->getOrderStatus($currentOrderId) : null,
         ]);
         if (null !== $paid) {
+            $this->cancelOtherOrders($this->synchronizer, $this->client, $this->credentialsResolver, $this->paymentMethodRepository, $payment, $paymentRequest->getMethod());
             $this->saveRequestAndRestorePaidMethod($paymentRequest, $payment, ...$paid);
         }
     }

@@ -637,6 +637,161 @@ final class ShopPaymentFlowTest extends IntegrationTestCase
         self::assertSame('CANCELED', PaymentDetails::of($payment)->getOrderStatus($orderId));
     }
 
+    #[TestWith(['another method', 'notification'])]
+    #[TestWith(['another method', 'return'])]
+    #[TestWith(['another method', 'status'])]
+    #[TestWith(['same method after a switch', 'notification'])]
+    #[TestWith(['same method after a switch', 'return'])]
+    #[TestWith(['same method after a switch', 'status'])]
+    #[TestWith(['same method', 'notification'])]
+    #[TestWith(['same method', 'status'])]
+    public function test_paid_order_cancels_the_other_open_payu_order_of_the_payment(string $secondOrder, string $confirmedBy): void
+    {
+        [$payment, $paidOrderId, $otherOrderId] = $this->createPaymentWithTwoPayUOrders($secondOrder);
+        $this->payu->setOrderStatus($paidOrderId, 'COMPLETED');
+
+        if ('notification' === $confirmedBy) {
+            self::assertSame(Response::HTTP_OK, $this->notifyOrder($paidOrderId)->getStatusCode());
+        } elseif ('return' === $confirmedBy) {
+            $this->client->request('GET', (string) parse_url($this->payu->order($otherOrderId)['continueUrl'], PHP_URL_PATH));
+            self::assertTrue($this->client->getResponse()->isRedirect());
+        } else {
+            $this->postPaymentRequest(['paymentId' => $payment->getId(), 'paymentMethodCode' => self::METHOD_CODE, 'action' => 'status']);
+            self::assertSame(Response::HTTP_CREATED, $this->client->getResponse()->getStatusCode());
+        }
+
+        self::assertSame('CANCELED', $this->payu->order($otherOrderId)['status']);
+        self::assertCount(1, $this->payu->requests('DELETE', '#^/api/v2_1/orders/' . $otherOrderId . '$#'));
+        $payment = $this->reloadPayment($payment);
+        self::assertSame('completed', $payment->getState());
+        self::assertSame(self::METHOD_CODE, $payment->getMethod()?->getCode());
+        $details = PaymentDetails::of($payment);
+        self::assertSame($paidOrderId, $details->getCompletedOrderId());
+        self::assertSame('CANCELED', $details->getOrderStatus($otherOrderId));
+        self::assertSame(
+            'another method' === $secondOrder ? [['type' => PaymentDetails::WARNING_PAYMENT_METHOD_CHANGED, 'order_id' => $paidOrderId]] : [],
+            $details->warnings(),
+        );
+    }
+
+    #[TestWith(['PENDING'])]
+    #[TestWith(['WAITING_FOR_CONFIRMATION'])]
+    public function test_paid_order_cancels_the_other_payu_order_in_progress(string $otherOrderStatus): void
+    {
+        [$payment, $paidOrderId, $otherOrderId] = $this->createPaymentWithTwoPayUOrders('another method');
+        $this->payu->setOrderStatus($paidOrderId, 'COMPLETED');
+        $this->payu->setOrderStatus($otherOrderId, $otherOrderStatus);
+
+        self::assertSame(Response::HTTP_OK, $this->notifyOrder($paidOrderId)->getStatusCode());
+
+        self::assertSame('CANCELED', $this->payu->order($otherOrderId)['status']);
+        self::assertSame('CANCELED', $this->details($payment)->getOrderStatus($otherOrderId));
+        self::assertSame('completed', $this->reloadPayment($payment)->getState());
+    }
+
+    public function test_other_payu_order_that_is_already_paid_is_not_cancelled_but_recorded_as_a_duplicate_payment(): void
+    {
+        [$payment, $paidOrderId, $otherOrderId] = $this->createPaymentWithTwoPayUOrders('same method');
+        $this->payu->setOrderStatus($paidOrderId, 'COMPLETED');
+        $this->payu->setOrderStatus($otherOrderId, 'COMPLETED');
+
+        self::assertSame(Response::HTTP_OK, $this->notifyOrder($paidOrderId)->getStatusCode());
+
+        self::assertSame([], $this->payu->requests('DELETE'));
+        $payment = $this->reloadPayment($payment);
+        self::assertSame('completed', $payment->getState());
+        $details = PaymentDetails::of($payment);
+        self::assertSame($paidOrderId, $details->getCompletedOrderId());
+        self::assertSame([['type' => PaymentDetails::WARNING_DUPLICATE_PAYMENT, 'order_id' => $otherOrderId]], $details->warnings());
+    }
+
+    public function test_other_paid_payu_order_with_another_amount_is_not_cancelled_when_restoring_the_paid_method(): void
+    {
+        $payment = $this->createPlacedOrder();
+        $this->payInShop();
+        $failingOrderId = $this->payu->lastOrderId();
+        $this->finalizeCaptureRequests(PaymentRequestTransitions::TRANSITION_FAIL);
+        $this->payInShop();
+        $paidOrderId = $this->payu->lastOrderId();
+        $payment = $this->reloadPayment($payment);
+        $payment->setMethod($this->createPayUMethod('PAYU2', '999999', 'other-second-key'));
+        $this->em()->flush();
+        $this->payInShop();
+        $otherOrderId = $this->payu->lastOrderId();
+        $this->payu->setOrderStatus($paidOrderId, 'COMPLETED');
+        $this->payu->setOrderStatus($otherOrderId, 'COMPLETED');
+        $this->payu->overrideOrder($otherOrderId, 'totalAmount', '1400');
+        $this->payu->failNextRequest(503, pathPattern: '#/orders/' . $failingOrderId . '$#');
+
+        $this->postPaymentRequest(['paymentId' => $payment->getId(), 'paymentMethodCode' => self::METHOD_CODE, 'action' => 'status']);
+
+        self::assertSame([], $this->payu->requests('DELETE', '#^/api/v2_1/orders/' . $otherOrderId . '$#'));
+        self::assertSame('CANCELED', $this->payu->order($failingOrderId)['status']);
+        $payment = $this->reloadPayment($payment);
+        self::assertSame('completed', $payment->getState());
+        self::assertSame(self::METHOD_CODE, $payment->getMethod()?->getCode());
+        $details = PaymentDetails::of($payment);
+        self::assertSame($paidOrderId, $details->getCompletedOrderId());
+        self::assertSame('COMPLETED', $details->getOrderStatus($otherOrderId));
+    }
+
+    #[TestWith(['GET'])]
+    #[TestWith(['DELETE'])]
+    public function test_payu_error_for_the_other_order_does_not_block_the_paid_payment(string $failedHttpMethod): void
+    {
+        [$payment, $paidOrderId, $otherOrderId] = $this->createPaymentWithTwoPayUOrders('another method');
+        $this->payu->setOrderStatus($paidOrderId, 'COMPLETED');
+        $this->payu->failNextRequest(503, pathPattern: '#/orders/' . $otherOrderId . '$#', method: $failedHttpMethod);
+
+        self::assertSame(Response::HTTP_OK, $this->notifyOrder($paidOrderId)->getStatusCode());
+
+        $payment = $this->reloadPayment($payment);
+        self::assertSame('completed', $payment->getState());
+        self::assertSame(self::METHOD_CODE, $payment->getMethod()?->getCode());
+        self::assertSame('NEW', PaymentDetails::of($payment)->getOrderStatus($otherOrderId));
+        self::assertSame(PaymentRequestInterface::STATE_COMPLETED, $this->paymentRequests(PaymentRequestInterface::ACTION_NOTIFY)[0]->getState());
+
+        $this->payu->setOrderStatus($otherOrderId, 'COMPLETED');
+        $body = $this->payu->orderNotificationBody($otherOrderId);
+        self::assertSame(Response::HTTP_OK, $this->notify($body, FakePayU::signatureHeader($body, 'other-second-key'), 'PAYU2')->getStatusCode());
+
+        $details = $this->details($payment);
+        self::assertSame($paidOrderId, $details->getCompletedOrderId());
+        self::assertContains(['type' => PaymentDetails::WARNING_DUPLICATE_PAYMENT, 'order_id' => $otherOrderId], $details->warnings());
+    }
+
+    /**
+     * @return array{PaymentInterface, string, string} the payment and its two PayU orders, the older one first
+     */
+    private function createPaymentWithTwoPayUOrders(string $secondOrder): array
+    {
+        $payment = $this->createPlacedOrder();
+        $payu = $payment->getMethod();
+        self::assertNotNull($payu);
+
+        if ('same method' === $secondOrder) {
+            foreach ([1, 2] as $ignored) {
+                $this->postPaymentRequest(['paymentId' => $payment->getId(), 'paymentMethodCode' => self::METHOD_CODE, 'payload' => ['continue_url' => 'https://app.example/payment/return']]);
+            }
+        } else {
+            $this->payInShop();
+            $payment = $this->reloadPayment($payment);
+            $payment->setMethod('another method' === $secondOrder ? $this->createPayUMethod('PAYU2', '999999', 'other-second-key') : $this->createBankTransferMethod($payment));
+            $this->em()->flush();
+            if ('another method' !== $secondOrder) {
+                $payment = $this->reloadPayment($payment);
+                $payment->setMethod($this->em()->find($payu::class, $payu->getId()));
+                $this->em()->flush();
+            }
+            $this->payInShop();
+        }
+
+        $orderIds = $this->payu->orderIds();
+        self::assertCount(2, $orderIds);
+
+        return [$payment, $orderIds[0], $orderIds[1]];
+    }
+
     private function finalizeCaptureRequests(string $transition): void
     {
         $stateMachine = self::service(StateMachineInterface::class, 'sylius_abstraction.state_machine');
