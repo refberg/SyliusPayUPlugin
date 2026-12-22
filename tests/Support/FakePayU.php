@@ -15,7 +15,7 @@ use function array_key_last;
 use function array_keys;
 use function array_map;
 use function array_merge;
-use function array_shift;
+use function array_splice;
 use function array_values;
 use function count;
 use function explode;
@@ -66,7 +66,7 @@ final class FakePayU
     /** @var list<array{method: string, path: string, body: string, headers: array<string, string>}> */
     private array $requests = [];
 
-    /** @var list<array{int, array<string, mixed>}> */
+    /** @var list<array{int, array<string, mixed>, string|null, string|null}> */
     private array $queuedFailures = [];
 
     private int $tokenCounter = 0;
@@ -107,10 +107,12 @@ final class FakePayU
             return self::json(401, ['error' => 'invalid_token']);
         }
 
-        if ([] !== $this->queuedFailures) {
-            [$status, $data] = array_shift($this->queuedFailures);
+        foreach ($this->queuedFailures as $index => [$status, $data, $pathPattern, $failedMethod]) {
+            if ((null === $pathPattern || 1 === preg_match($pathPattern, $path)) && (null === $failedMethod || $failedMethod === $method)) {
+                array_splice($this->queuedFailures, $index, 1);
 
-            return self::json($status, $data);
+                return self::json($status, $data);
+            }
         }
 
         if ('POST' === $method && '/api/v2_1/orders' === $path) {
@@ -178,14 +180,17 @@ final class FakePayU
         $this->orders[$orderId][$field] = $value;
     }
 
-    public function failNextRequest(int $httpStatus, string $payuStatusCode = 'ERROR_INTERNAL', ?string $codeLiteral = null): void
+    /**
+     * The next request (to a path matching $pathPattern and with this HTTP method, when given) fails with this HTTP status.
+     */
+    public function failNextRequest(int $httpStatus, string $payuStatusCode = 'ERROR_INTERNAL', ?string $codeLiteral = null, ?string $pathPattern = null, ?string $method = null): void
     {
         $status = ['statusCode' => $payuStatusCode];
         if (null !== $codeLiteral) {
             $status['codeLiteral'] = $codeLiteral;
         }
 
-        $this->queuedFailures[] = [$httpStatus, ['status' => $status]];
+        $this->queuedFailures[] = [$httpStatus, ['status' => $status], $pathPattern, $method];
     }
 
     /**

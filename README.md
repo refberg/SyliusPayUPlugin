@@ -268,6 +268,17 @@ records a warning in the payment details (`refberg_payu.warnings`) and logs a cr
 The same applies to a PayU order paid after the payment failed or was cancelled in Sylius
 (`payment_completed_after_failure` warning). Refund such a payment manually in the PayU panel.
 
+When a PayU order completes the payment, the plugin asks PayU to cancel the other open PayU orders of that payment
+(at most the three newest) and reads their status again. An order that is already paid is not cancelled: it is
+recorded as `duplicate_payment` and needs a manual refund. If the payment amount or currency has changed since that
+order was created, or PayU returns an error while the plugin verifies the paid order, only an error is logged; such an
+order needs a manual refund too. An error is also logged when the cancellation fails, is not confirmed or was not
+attempted; it is not repeated, so check those orders in the PayU panel.
+There is one exception to both rules: when the encryption of payment data is disabled in Sylius, the other order was
+created with another payment method and it is still `NEW` in the payment details (for example because its status could
+not be read or it was not checked), restoring the paid method may send a cancel request for that order (again), even if
+it has been paid. In the PayU sandbox such a request did not change or refund a paid order.
+
 While the payment is `processing`, Sylius does not let the customer change its payment method in the shop or through
 the API: the shop order page shows no payment method choice, **Pay** leads to the thank-you page, and
 `PATCH /api/v2/shop/orders/{tokenValue}/payments/{paymentId}` ends with HTTP 500 from the Sylius core
@@ -283,7 +294,8 @@ when the customer switched the payment method failed) and PayU cancels the `PEND
 
 When the customer switches to another payment method while the PayU order is still `NEW`, Sylius cancels the capture
 payment request and the plugin asks PayU to cancel that order. The answer is only logged: PayU answers with success
-also for an order it did not cancel, so the order status changes only with a notification or a status check.
+also for an order it did not cancel, so the order status changes only with a notification, a status check or when
+the plugin reads it after another PayU order paid the payment (see above).
 A `CANCELED` order of a payment that now uses a method outside PayU does not fail the payment.
 
 The payment becomes `processing` only when the plugin learns the `PENDING` status. If the customer starts paying in PayU
@@ -379,8 +391,11 @@ refund to PayU. Partial refunds only show up in the payment details, because Syl
 ## Security notes
 
 - Secrets are stored in the gateway configuration, which Sylius encrypts.
-- Refunds and cancellations are sent to PayU only for a payment that is already refunded or cancelled in Sylius,
-  so they cannot be triggered through the shop API.
+- Refunds are sent to PayU only for a payment that is already refunded in Sylius, so they cannot be triggered through
+  the shop API.
+- Cancellations are sent to PayU only when the payment is cancelled in Sylius, when the payment method is changed
+  while the PayU order is still `NEW`, or for the other open PayU orders of a payment after the PayU API confirmed that
+  one of its orders is paid.
 - Secrets and OAuth tokens are never logged or put into payment request data.
   Exception messages contain only HTTP and PayU status codes.
 - The OAuth token is cached in the `refberg_payu.cache` pool (by default `cache.app`) until shortly before it expires.

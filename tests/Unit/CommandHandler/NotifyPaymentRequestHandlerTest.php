@@ -4,20 +4,30 @@ declare(strict_types=1);
 
 namespace Tests\Refberg\SyliusPayUPlugin\Unit\CommandHandler;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use Refberg\SyliusPayUPlugin\Api\Exception\PayUApiException;
+use Refberg\SyliusPayUPlugin\Api\Exception\PayUAuthenticationException;
+use Refberg\SyliusPayUPlugin\Api\Exception\PayUException;
+use Refberg\SyliusPayUPlugin\Api\Exception\PayUTransportException;
 use Refberg\SyliusPayUPlugin\Api\Model\PayUOrder;
 use Refberg\SyliusPayUPlugin\Api\Model\RefundCreated;
+use Refberg\SyliusPayUPlugin\Api\PayUClientInterface;
 use Refberg\SyliusPayUPlugin\Command\NotifyPaymentRequest;
 use Refberg\SyliusPayUPlugin\CommandHandler\NotifyPaymentRequestHandler;
 use Refberg\SyliusPayUPlugin\Config\CredentialsResolver;
+use Refberg\SyliusPayUPlugin\Config\PayUCredentials;
+use Refberg\SyliusPayUPlugin\EventListener\CaptureCancelledListener;
 use Refberg\SyliusPayUPlugin\Notification\NotificationParser;
+use Refberg\SyliusPayUPlugin\Order\PayUOrderValidator;
 use Refberg\SyliusPayUPlugin\Payment\PaymentDetails;
 use Refberg\SyliusPayUPlugin\Payment\PaymentLockerInterface;
+use Refberg\SyliusPayUPlugin\Payment\PaymentStateApplier;
 use Refberg\SyliusPayUPlugin\Payment\PaymentStateApplierInterface;
+use Refberg\SyliusPayUPlugin\Payment\PaymentSynchronizer;
 use Refberg\SyliusPayUPlugin\Payment\PaymentSynchronizerInterface;
 use Refberg\SyliusPayUPlugin\PayUGateway;
 use Refberg\SyliusPayUPlugin\Signature\SignatureVerifier;
@@ -26,22 +36,35 @@ use Sylius\Bundle\PayumBundle\Model\GatewayConfig;
 use Sylius\Component\Core\Model\Payment;
 use Sylius\Component\Core\Model\PaymentMethod;
 use Sylius\Component\Payment\Model\PaymentInterface;
+use Sylius\Component\Payment\Model\PaymentMethodInterface;
 use Sylius\Component\Payment\Model\PaymentRequest;
 use Sylius\Component\Payment\Model\PaymentRequestInterface;
 use Sylius\Component\Payment\PaymentTransitions;
+use Sylius\Component\Payment\Repository\PaymentMethodRepositoryInterface;
 use Sylius\Component\Payment\Repository\PaymentRequestRepositoryInterface;
+use Symfony\Component\Workflow\Event\CompletedEvent;
+use Symfony\Component\Workflow\Marking;
 use Tests\Refberg\SyliusPayUPlugin\Support\FakePayU;
 use Tests\Refberg\SyliusPayUPlugin\Support\MemoryLogger;
 use Tests\Refberg\SyliusPayUPlugin\Support\PaymentStateMachine;
 use function array_column;
 use function array_filter;
+use function array_key_first;
 use function array_keys;
+use function array_shift;
+use function array_values;
+use function count;
+use function is_string;
 use function json_encode;
+use function str_starts_with;
 use const JSON_THROW_ON_ERROR;
 
 final class NotifyPaymentRequestHandlerTest extends TestCase
 {
     private const HASH = '3f2504e0-4f89-11d3-9a0c-0305e82c3301';
+
+    /** @var list<string> PayU API calls as "METHOD orderId" */
+    private array $payuCalls = [];
 
     public function test_invalid_configuration_fails_the_request(): void
     {
@@ -369,8 +392,293 @@ final class NotifyPaymentRequestHandlerTest extends TestCase
         self::assertSame(PaymentRequestInterface::STATE_PROCESSING, $refund->getState());
     }
 
+    #[TestWith(['NEW'])]
+    #[TestWith(['PENDING'])]
+    #[TestWith(['WAITING_FOR_CONFIRMATION'])]
+    public function test_other_open_order_is_cancelled_and_its_status_is_read_again(string $status): void
+    {
+        [$payment, $logger] = $this->payFirstOrder(['ORDER2'], ['GET ORDER2' => [$status, 'CANCELED']]);
+
+        self::assertSame(['GET ORDER1', 'GET ORDER2', 'DELETE ORDER2', 'GET ORDER2'], $this->payuCalls);
+        self::assertSame('CANCELED', PaymentDetails::of($payment)->getOrderStatus('ORDER2'));
+        self::assertSame('ORDER1', PaymentDetails::of($payment)->getCompletedOrderId());
+        self::assertSame([], $logger->records);
+    }
+
+    /**
+     * @param list<array{type: string, order_id: string}> $warnings
+     */
+    #[TestWith(['COMPLETED', 1500, [['type' => PaymentDetails::WARNING_DUPLICATE_PAYMENT, 'order_id' => 'ORDER2']]])]
+    #[TestWith(['COMPLETED', 1400, []])]
+    #[TestWith(['CANCELED', 1500, []])]
+    #[TestWith(['CANCELED', 1400, []])]
+    public function test_other_order_with_a_final_status_is_never_cancelled(string $status, int $amount, array $warnings): void
+    {
+        [$payment, $logger] = $this->payFirstOrder(['ORDER2'], ['GET ORDER2' => [$status]], $amount);
+
+        self::assertNotContains('DELETE ORDER2', $this->payuCalls);
+        self::assertSame($status, PaymentDetails::of($payment)->getOrderStatus('ORDER2'));
+        self::assertSame($warnings, PaymentDetails::of($payment)->warnings());
+        self::assertSame([], $logger->records);
+    }
+
+    public function test_other_order_with_another_amount_is_cancelled_without_an_error(): void
+    {
+        [$payment, $logger] = $this->payFirstOrder(['ORDER2'], ['GET ORDER2' => ['NEW', 'CANCELED']], 1400);
+
+        self::assertContains('DELETE ORDER2', $this->payuCalls);
+        self::assertSame('CANCELED', PaymentDetails::of($payment)->getOrderStatus('ORDER2'));
+        self::assertSame([], $logger->records);
+    }
+
+    public function test_other_order_paid_just_before_the_cancel_request_is_a_duplicate_payment(): void
+    {
+        [$payment, $logger] = $this->payFirstOrder(['ORDER2'], ['GET ORDER2' => ['PENDING', 'COMPLETED']]);
+
+        self::assertSame([['type' => PaymentDetails::WARNING_DUPLICATE_PAYMENT, 'order_id' => 'ORDER2']], PaymentDetails::of($payment)->warnings());
+        self::assertSame('ORDER1', PaymentDetails::of($payment)->getCompletedOrderId());
+        self::assertSame([], $logger->records);
+    }
+
+    public function test_other_order_still_open_after_the_cancel_request_is_logged_and_the_next_one_is_cancelled(): void
+    {
+        [$payment, $logger] = $this->payFirstOrder(['ORDER2', 'ORDER3'], ['GET ORDER3' => ['NEW', 'PENDING'], 'GET ORDER2' => ['NEW', 'CANCELED']]);
+
+        self::assertSame('PENDING', PaymentDetails::of($payment)->getOrderStatus('ORDER3'));
+        self::assertSame('CANCELED', PaymentDetails::of($payment)->getOrderStatus('ORDER2'));
+        self::assertSame([self::cancelError('ORDER3', 'PENDING', 'PayU order "ORDER3" is "PENDING" after the cancel request.')], $logger->records);
+    }
+
+    #[TestWith([new PayUApiException('failed', 503)])]
+    #[TestWith([new PayUApiException('failed', 401)])]
+    #[TestWith([new PayUAuthenticationException('failed')])]
+    public function test_payu_error_for_one_order_is_logged_and_the_next_one_is_cancelled(PayUException $exception): void
+    {
+        [$payment, $logger, $paymentRequest] = $this->payFirstOrder(['ORDER2', 'ORDER3'], ['DELETE ORDER3' => [$exception], 'GET ORDER3' => ['NEW'], 'GET ORDER2' => ['NEW', 'CANCELED']]);
+
+        self::assertSame('CANCELED', PaymentDetails::of($payment)->getOrderStatus('ORDER2'));
+        self::assertSame([self::cancelError('ORDER3', 'NEW', 'failed')], $logger->records);
+        self::assertSame(PaymentInterface::STATE_COMPLETED, $payment->getState());
+        self::assertSame(PaymentRequestInterface::STATE_COMPLETED, $paymentRequest->getState());
+    }
+
+    /**
+     * @param array<string, list<string|PayUException>> $answers
+     * @param list<string> $calls
+     */
+    #[DataProvider('unreachablePayU')]
+    public function test_unreachable_payu_stops_cancelling_and_the_unchecked_orders_are_logged(array $answers, array $calls, ?string $knownStatus): void
+    {
+        [$payment, $logger, $paymentRequest] = $this->payFirstOrder(['ORDER2', 'ORDER3', 'ORDER4'], $answers);
+
+        self::assertSame(['GET ORDER1', ...$calls], $this->payuCalls);
+        self::assertSame([self::cancelError('ORDER4', $knownStatus, 'unreachable'), self::uncheckedError(['ORDER3', 'ORDER2'])], $logger->records);
+        self::assertSame(PaymentInterface::STATE_COMPLETED, $payment->getState());
+        self::assertSame(PaymentRequestInterface::STATE_COMPLETED, $paymentRequest->getState());
+    }
+
+    /**
+     * @return iterable<string, array{array<string, list<string|PayUException>>, list<string>, string|null}>
+     */
+    public static function unreachablePayU(): iterable
+    {
+        $exception = new PayUTransportException('unreachable');
+
+        yield 'first read' => [['GET ORDER4' => [$exception]], ['GET ORDER4'], null];
+        yield 'cancel' => [['GET ORDER4' => ['NEW'], 'DELETE ORDER4' => [$exception]], ['GET ORDER4', 'DELETE ORDER4'], 'NEW'];
+        yield 'read after the cancel' => [['GET ORDER4' => ['NEW', $exception]], ['GET ORDER4', 'DELETE ORDER4', 'GET ORDER4'], 'NEW'];
+    }
+
+    public function test_paid_order_that_cannot_be_verified_is_logged_and_keeps_the_recorded_payment_details(): void
+    {
+        [$payment, $logger] = $this->payFirstOrder(['ORDER2', 'ORDER3', 'ORDER4'], [
+            'GET ORDER4' => ['COMPLETED'],
+            'GET ORDER3' => ['COMPLETED', new PayUTransportException('unreachable')],
+        ]);
+
+        $details = PaymentDetails::of($payment);
+        self::assertSame('ORDER1', $details->getCompletedOrderId());
+        self::assertSame('COMPLETED', $details->getOrderStatus('ORDER3'));
+        self::assertSame('NEW', $details->getOrderStatus('ORDER2'));
+        self::assertSame([['type' => PaymentDetails::WARNING_DUPLICATE_PAYMENT, 'order_id' => 'ORDER4']], $details->warnings());
+        self::assertSame([
+            [
+                'level' => 'error',
+                'message' => 'Another PayU order of a paid payment is paid too, but it could not be verified; refund it manually in the PayU panel.',
+                'context' => ['payment_id' => 42, 'payu_order_id' => 'ORDER3', 'payu_status' => 'COMPLETED', 'reason' => 'unreachable'],
+            ],
+            self::uncheckedError(['ORDER2']),
+        ], $logger->records);
+    }
+
+    /**
+     * @param list<string|PayUException> $answers
+     */
+    #[TestWith([['COMPLETED'], 1400])]
+    #[TestWith([['COMPLETED', new PayUTransportException('unreachable')], 1500])]
+    #[TestWith([['NEW', 'CANCELED'], 1400])]
+    public function test_capture_cancelled_after_the_paid_method_is_restored_does_not_cancel_a_finished_order(array $answers, int $amount): void
+    {
+        [$payment] = $this->payFirstOrder(['ORDER2'], ['GET ORDER2' => $answers], $amount);
+        $capture = self::processingRequest($payment, self::payuMethod(), PaymentRequestInterface::ACTION_CAPTURE, 'ORDER2');
+        $capture->setState(PaymentRequestInterface::STATE_CANCELLED);
+        $client = $this->createMock(PayUClientInterface::class);
+        $client->expects(self::never())->method('cancelOrder');
+
+        (new CaptureCancelledListener(new CredentialsResolver(), $client))(new CompletedEvent($capture, new Marking()));
+    }
+
+    public function test_only_the_three_newest_other_orders_are_cancelled_and_the_rest_is_logged(): void
+    {
+        [$payment, $logger] = $this->payFirstOrder(['ORDER2', 'ORDER3', 'ORDER4', 'ORDER5', 'ORDER6'], [
+            'GET ORDER6' => ['NEW', 'CANCELED'],
+            'GET ORDER5' => ['NEW', 'CANCELED'],
+            'GET ORDER4' => ['NEW', 'CANCELED'],
+        ]);
+
+        self::assertSame(['DELETE ORDER6', 'DELETE ORDER5', 'DELETE ORDER4'], array_values(array_filter($this->payuCalls, static fn (string $call): bool => str_starts_with($call, 'DELETE'))));
+        self::assertSame(['ORDER3', 'ORDER2'], PaymentDetails::of($payment)->getOpenOrderIds());
+        self::assertSame([self::uncheckedError(['ORDER3', 'ORDER2'])], $logger->records);
+    }
+
+    public function test_other_orders_are_cancelled_with_the_method_that_created_them(): void
+    {
+        $method = self::payuMethod();
+        $unconfiguredMethod = self::payuMethod('PAYU3');
+        $unconfiguredMethod->getGatewayConfig()?->setConfig(['environment' => 'sandbox']);
+        $payment = self::openPayment($method, []);
+        $details = PaymentDetails::of($payment);
+        $details->addOrder('ORDER2', '000000001-42-ORDER2', 1500, 'PLN', 'PAYU2');
+        $details->addOrder('ORDER3', '000000001-42-ORDER3', 1500, 'PLN');
+        $details->addOrder('ORDER4', '000000001-42-ORDER4', 1500, 'PLN', 'PAYU3');
+        $details->save();
+        $methods = ['PAYU2' => self::payuMethod('PAYU2', '999999'), 'PAYU3' => $unconfiguredMethod];
+        $repository = self::createStub(PaymentMethodRepositoryInterface::class);
+        $repository->method('findOneBy')->willReturnCallback(static fn (array $criteria): ?PaymentMethod => is_string($criteria['code']) ? $methods[$criteria['code']] ?? null : null);
+        $posIds = [];
+        $client = self::createStub(PayUClientInterface::class);
+        $client->method('retrieveOrder')->willReturn(new PayUOrder('ORDER', null, 'NEW', 1500, 'PLN', null));
+        $client->method('cancelOrder')->willReturnCallback(static function (PayUCredentials $credentials, string $orderId) use (&$posIds): void {
+            $posIds[$orderId] = $credentials->posId;
+        });
+        $synchronizer = self::createStub(PaymentSynchronizerInterface::class);
+        $synchronizer->method('synchronize')->willReturnCallback(static function (PaymentInterface $synchronized, string $orderId): string {
+            $details = PaymentDetails::of($synchronized);
+            $details->recordOrderStatus($orderId, PayUOrder::STATUS_COMPLETED);
+            $details->save();
+
+            return PaymentStateApplierInterface::RESULT_COMPLETED;
+        });
+        $logger = new MemoryLogger();
+        [$handler] = $this->handler($synchronizer, self::orderBody('ORDER1'), method: $method, payment: $payment, logger: $logger, paymentMethodRepository: $repository, client: $client);
+
+        $handler(new NotifyPaymentRequest(self::HASH));
+
+        self::assertSame(['ORDER3' => FakePayU::POS_ID, 'ORDER2' => '999999'], $posIds);
+        self::assertSame(self::cancelError('ORDER4', null, 'Payment method "PAYU3" is missing the PayU "posId" setting.'), $logger->records[0]);
+    }
+
+    #[TestWith([PaymentStateApplierInterface::RESULT_UNCHANGED])]
+    #[TestWith([PaymentStateApplierInterface::RESULT_WARNING])]
+    #[TestWith([PaymentSynchronizerInterface::RESULT_INVALID])]
+    public function test_other_orders_are_cancelled_only_when_the_notified_order_completes_the_payment(string $result): void
+    {
+        $synchronizer = self::createStub(PaymentSynchronizerInterface::class);
+        $synchronizer->method('synchronize')->willReturn($result);
+        $client = $this->createMock(PayUClientInterface::class);
+        $client->expects(self::never())->method('retrieveOrder');
+        $client->expects(self::never())->method('cancelOrder');
+        [$handler, $paymentRequest] = $this->handler($synchronizer, self::orderBody('ORDER1'), client: $client);
+
+        $handler(new NotifyPaymentRequest(self::HASH));
+
+        self::assertSame(PaymentRequestInterface::STATE_COMPLETED, $paymentRequest->getState());
+    }
+
+    /**
+     * Handles the notification of the paid ORDER1 for a payment that also has the given open orders.
+     *
+     * @param list<string> $otherOrderIds
+     * @param array<string, list<string|PayUException>> $answers PayU answers by "METHOD orderId", the last one is repeated
+     *
+     * @return array{Payment, MemoryLogger, PaymentRequestInterface}
+     */
+    private function payFirstOrder(array $otherOrderIds, array $answers, int $otherOrderAmount = 1500): array
+    {
+        $answers['GET ORDER1'] = ['COMPLETED'];
+        $answer = function (string $call) use (&$answers): string {
+            $this->payuCalls[] = $call;
+            $queue = $answers[$call] ?? [''];
+            $next = $queue[array_key_first($queue)] ?? '';
+            if (count($queue) > 1) {
+                array_shift($answers[$call]);
+            }
+
+            return $next instanceof PayUException ? throw $next : $next;
+        };
+        $client = self::createStub(PayUClientInterface::class);
+        $client->method('retrieveOrder')->willReturnCallback(static fn (PayUCredentials $credentials, string $orderId): PayUOrder => new PayUOrder($orderId, '000000001-42-' . $orderId, $answer('GET ' . $orderId), 'ORDER1' === $orderId ? 1500 : $otherOrderAmount, 'PLN', $credentials->posId));
+        $client->method('cancelOrder')->willReturnCallback(static function (PayUCredentials $credentials, string $orderId) use ($answer): void {
+            $answer('DELETE ' . $orderId);
+        });
+        $stateMachine = new PaymentStateMachine();
+        $synchronizer = new PaymentSynchronizer($client, new PayUOrderValidator(), new PaymentStateApplier($stateMachine));
+        $method = self::payuMethod();
+        $payment = self::openPayment($method, $otherOrderIds);
+        $logger = new MemoryLogger();
+        [$handler, $paymentRequest] = $this->handler($synchronizer, self::orderBody('ORDER1'), method: $method, payment: $payment, stateMachine: $stateMachine, logger: $logger, client: $client);
+
+        $handler(new NotifyPaymentRequest(self::HASH));
+
+        return [$payment, $logger, $paymentRequest];
+    }
+
+    /**
+     * @param list<string> $otherOrderIds
+     */
+    private static function openPayment(PaymentMethod $method, array $otherOrderIds): Payment
+    {
+        $payment = self::paidPayment($method);
+        $payment->setState(PaymentInterface::STATE_NEW);
+        $payment->setDetails([]);
+        $details = PaymentDetails::of($payment);
+        foreach (['ORDER1', ...$otherOrderIds] as $orderId) {
+            $details->addOrder($orderId, '000000001-42-' . $orderId, 1500, 'PLN');
+        }
+        $details->save();
+
+        return $payment;
+    }
+
+    /**
+     * @return array{level: string, message: string, context: array<string, mixed>}
+     */
+    private static function cancelError(string $orderId, ?string $status, string $reason): array
+    {
+        return [
+            'level' => 'error',
+            'message' => 'Could not cancel another PayU order of a paid payment; check it in the PayU panel.',
+            'context' => ['payment_id' => 42, 'payu_order_id' => $orderId, 'payu_status' => $status, 'reason' => $reason],
+        ];
+    }
+
+    /**
+     * @param list<string> $orderIds
+     *
+     * @return array{level: string, message: string, context: array<string, mixed>}
+     */
+    private static function uncheckedError(array $orderIds): array
+    {
+        return [
+            'level' => 'error',
+            'message' => 'Other open PayU orders of a paid payment were not checked; check them in the PayU panel.',
+            'context' => ['payment_id' => 42, 'payu_order_ids' => $orderIds],
+        ];
+    }
+
     /**
      * @param PaymentRequestRepositoryInterface<PaymentRequestInterface>|null $paymentRequestRepository
+     * @param PaymentMethodRepositoryInterface<PaymentMethodInterface>|null $paymentMethodRepository
      *
      * @return array{NotifyPaymentRequestHandler, PaymentRequestInterface, Payment, PaymentMethod}
      */
@@ -384,6 +692,8 @@ final class NotifyPaymentRequestHandlerTest extends TestCase
         PaymentStateMachine $stateMachine = new PaymentStateMachine(),
         LoggerInterface $logger = new NullLogger(),
         ?PaymentRequestRepositoryInterface $paymentRequestRepository = null,
+        ?PaymentMethodRepositoryInterface $paymentMethodRepository = null,
+        ?PayUClientInterface $client = null,
     ): array {
         $method ??= self::payuMethod();
         $payment ??= self::paidPayment($method);
@@ -406,24 +716,26 @@ final class NotifyPaymentRequestHandlerTest extends TestCase
             $stateMachine,
             $logger,
             $paymentRequestRepository,
+            $paymentMethodRepository,
+            $client,
         );
 
         return [$handler, $paymentRequest, $payment, $method];
     }
 
-    private static function payuMethod(): PaymentMethod
+    private static function payuMethod(string $code = 'PAYU', string $posId = FakePayU::POS_ID): PaymentMethod
     {
         $gatewayConfig = new GatewayConfig();
         $gatewayConfig->setFactoryName(PayUGateway::FACTORY_NAME);
         $gatewayConfig->setConfig([
             'environment' => 'sandbox',
-            'pos_id' => FakePayU::POS_ID,
+            'pos_id' => $posId,
             'second_key' => FakePayU::SECOND_KEY,
             'oauth_client_id' => FakePayU::CLIENT_ID,
             'oauth_client_secret' => FakePayU::CLIENT_SECRET,
         ]);
         $method = new PaymentMethod();
-        $method->setCode('PAYU');
+        $method->setCode($code);
         $method->setGatewayConfig($gatewayConfig);
 
         return $method;

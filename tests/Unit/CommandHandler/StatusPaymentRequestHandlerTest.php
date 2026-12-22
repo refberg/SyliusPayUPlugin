@@ -7,6 +7,8 @@ namespace Tests\Refberg\SyliusPayUPlugin\Unit\CommandHandler;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Refberg\SyliusPayUPlugin\Api\Exception\PayUApiException;
+use Refberg\SyliusPayUPlugin\Api\Model\PayUOrder;
+use Refberg\SyliusPayUPlugin\Api\PayUClientInterface;
 use Refberg\SyliusPayUPlugin\Command\StatusPaymentRequest;
 use Refberg\SyliusPayUPlugin\CommandHandler\StatusPaymentRequestHandler;
 use Refberg\SyliusPayUPlugin\Config\CredentialsResolver;
@@ -118,6 +120,60 @@ final class StatusPaymentRequestHandlerTest extends TestCase
         self::assertSame($method, $payment->getMethod());
         self::assertSame([[PaymentRequestInterface::STATE_FAILED, 'BANK_TRANSFER']], $this->saved);
         self::assertSame([['type' => PaymentDetails::WARNING_PAYMENT_METHOD_CHANGED, 'order_id' => 'ORDER2']], PaymentDetails::of($payment)->warnings());
+    }
+
+    #[TestWith([false, PaymentRequestInterface::STATE_COMPLETED])]
+    #[TestWith([true, PaymentRequestInterface::STATE_FAILED])]
+    public function test_paid_order_cancels_the_other_open_order_before_the_paid_method_is_restored(bool $olderOrderFails, string $expectedState): void
+    {
+        $method = self::payuMethod();
+        $payment = self::payment($method, ['ORDER1', 'ORDER2']);
+        $otherMethod = new PaymentMethod();
+        $otherMethod->setCode('BANK_TRANSFER');
+        $payment->setMethod($otherMethod);
+        $statusRequest = self::request($payment, $method, PaymentRequestInterface::ACTION_STATUS, PaymentRequestInterface::STATE_NEW, null);
+        $synchronizer = self::createStub(PaymentSynchronizerInterface::class);
+        $synchronizer->method('synchronize')->willReturnCallback(static function (PaymentInterface $synchronized, string $orderId) use ($olderOrderFails): string {
+            if ('ORDER1' === $orderId) {
+                return $olderOrderFails ? throw new PayUApiException('Retrieving PayU order failed (HTTP 503).', 503) : PaymentStateApplierInterface::RESULT_UNCHANGED;
+            }
+            $details = PaymentDetails::of($synchronized);
+            $details->recordOrderStatus($orderId, PayUOrder::STATUS_COMPLETED);
+            $details->save();
+
+            return PaymentStateApplierInterface::RESULT_COMPLETED;
+        });
+        $canceled = [];
+        $client = self::createStub(PayUClientInterface::class);
+        $client->method('cancelOrder')->willReturnCallback(static function (PayUCredentials $credentials, string $orderId) use (&$canceled, $payment): void {
+            $canceled[] = [$orderId, $payment->getMethod()?->getCode()];
+        });
+        $client->method('retrieveOrder')->willReturnCallback(static function (PayUCredentials $credentials, string $orderId) use (&$canceled): PayUOrder {
+            return new PayUOrder($orderId, null, [] === $canceled ? PayUOrder::STATUS_NEW : PayUOrder::STATUS_CANCELED, 1500, 'PLN', null);
+        });
+
+        $this->invoke($statusRequest, [$statusRequest], $synchronizer, client: $client);
+
+        self::assertSame([['ORDER1', 'BANK_TRANSFER']], $canceled);
+        self::assertSame(PayUOrder::STATUS_CANCELED, PaymentDetails::of($payment)->getOrderStatus('ORDER1'));
+        self::assertSame($method, $payment->getMethod());
+        self::assertSame($expectedState, $statusRequest->getState());
+    }
+
+    public function test_other_orders_are_not_cancelled_when_no_order_completes_the_payment(): void
+    {
+        $method = self::payuMethod();
+        $payment = self::payment($method, ['ORDER1', 'ORDER2']);
+        $statusRequest = self::request($payment, $method, PaymentRequestInterface::ACTION_STATUS, PaymentRequestInterface::STATE_NEW, null);
+        $synchronizer = self::createStub(PaymentSynchronizerInterface::class);
+        $synchronizer->method('synchronize')->willReturn(PaymentStateApplierInterface::RESULT_UNCHANGED);
+        $client = $this->createMock(PayUClientInterface::class);
+        $client->expects(self::never())->method('retrieveOrder');
+        $client->expects(self::never())->method('cancelOrder');
+
+        $this->invoke($statusRequest, [$statusRequest], $synchronizer, client: $client);
+
+        self::assertSame(PaymentRequestInterface::STATE_COMPLETED, $statusRequest->getState());
     }
 
     public function test_paid_order_of_the_current_method_does_not_save_the_request(): void
@@ -297,7 +353,7 @@ final class StatusPaymentRequestHandlerTest extends TestCase
      * @param list<PaymentRequestInterface> $requests
      * @param PaymentMethodRepositoryInterface<PaymentMethodInterface>|null $paymentMethodRepository
      */
-    private function invoke(PaymentRequestInterface $statusRequest, array $requests, PaymentSynchronizerInterface $synchronizer, MemoryLogger $logger = new MemoryLogger(), ?PaymentLockerInterface $locker = null, ?PaymentMethodRepositoryInterface $paymentMethodRepository = null): void
+    private function invoke(PaymentRequestInterface $statusRequest, array $requests, PaymentSynchronizerInterface $synchronizer, MemoryLogger $logger = new MemoryLogger(), ?PaymentLockerInterface $locker = null, ?PaymentMethodRepositoryInterface $paymentMethodRepository = null, ?PayUClientInterface $client = null): void
     {
         $paymentRequestProvider = self::createStub(PaymentRequestProviderInterface::class);
         $paymentRequestProvider->method('provide')->willReturn($statusRequest);
@@ -319,6 +375,7 @@ final class StatusPaymentRequestHandlerTest extends TestCase
             $logger,
             $paymentRequestRepository,
             $paymentMethodRepository,
+            $client,
         );
 
         $handler(new StatusPaymentRequest('3f2504e0-4f89-11d3-9a0c-0305e82c3301'));

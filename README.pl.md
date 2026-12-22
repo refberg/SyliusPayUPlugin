@@ -268,6 +268,17 @@ Plugin zapisuje ostrzeżenie w szczegółach płatności (`refberg_payu.warnings
 na kanale `payu`. Tak samo jest z zamówieniem PayU opłaconym po tym, jak płatność w Syliusie stała się nieudana
 albo została anulowana (ostrzeżenie `payment_completed_after_failure`). Taką płatność trzeba zwrócić ręcznie w panelu PayU.
 
+Gdy zamówienie PayU opłaci płatność, plugin prosi PayU o anulowanie pozostałych otwartych zamówień PayU tej
+płatności (najwyżej trzech najnowszych) i ponownie odczytuje ich status. Zamówienie już opłacone nie jest anulowane:
+zostaje zapisane jako `duplicate_payment` i wymaga ręcznego zwrotu. Jeśli kwota lub waluta płatności zmieniła się od
+utworzenia tego zamówienia albo PayU zwróci błąd, gdy plugin weryfikuje opłacone zamówienie, powstaje tylko błąd
+w logu; takie zamówienie też wymaga ręcznego zwrotu. Błąd trafia do logu także wtedy, gdy anulowanie się nie uda,
+nie zostanie potwierdzone albo nie było próbowane; plugin go nie powtarza, więc sprawdź te zamówienia w panelu PayU.
+Od obu tych zasad jest jeden wyjątek: gdy szyfrowanie danych płatności w Syliusie jest wyłączone, pozostałe zamówienie
+powstało inną metodą płatności, a w szczegółach płatności nadal ma status `NEW` (np. nie udało się odczytać jego statusu
+albo nie zostało sprawdzone), przywrócenie opłaconej metody może wysłać żądanie anulowania tego zamówienia (ponownie),
+nawet jeśli zostało opłacone. W sandboxie PayU takie żądanie nie zmieniło ani nie zwróciło opłaconego zamówienia.
+
 Dopóki płatność ma stan `processing`, Sylius nie pozwala klientowi zmienić jej metody w sklepie ani przez API:
 strona zamówienia w sklepie nie pokazuje wyboru metody płatności, **Zapłać** prowadzi na stronę podziękowania,
 a `PATCH /api/v2/shop/orders/{tokenValue}/payments/{paymentId}` kończy się błędem HTTP 500 z rdzenia Syliusa
@@ -284,7 +295,8 @@ stanu płatności.
 
 Gdy klient zmieni metodę płatności, a zamówienie PayU ma jeszcze status `NEW`, Sylius anuluje żądanie płatności capture,
 a plugin prosi PayU o anulowanie tego zamówienia. Odpowiedź trafia tylko do logu: PayU odpowiada sukcesem także dla
-zamówienia, którego nie anulowało, więc status zamówienia zmienia dopiero powiadomienie albo sprawdzenie statusu.
+zamówienia, którego nie anulowało, więc status zamówienia zmienia dopiero powiadomienie, sprawdzenie statusu albo
+odczyt po opłaceniu płatności innym zamówieniem PayU (patrz wyżej).
 Zamówienie `CANCELED` płatności, która ma już metodę spoza PayU, nie oznacza płatności jako nieudanej.
 
 Płatność przechodzi w stan `processing` dopiero, gdy plugin pozna status `PENDING`. Jeśli klient zacznie płacić w PayU,
@@ -381,8 +393,10 @@ wysyłany kolejny zwrot. Zwroty częściowe są widoczne tylko w szczegółach p
 ## Bezpieczeństwo
 
 - Sekrety są przechowywane w konfiguracji bramki, którą Sylius szyfruje.
-- Zwroty i anulowania trafiają do PayU tylko dla płatności już zwróconej lub anulowanej w Syliusie,
-  więc nie da się ich wywołać przez shop API.
+- Zwroty trafiają do PayU tylko dla płatności już zwróconej w Syliusie, więc nie da się ich wywołać przez shop API.
+- Anulowania trafiają do PayU tylko wtedy, gdy płatność zostanie anulowana w Syliusie, gdy metoda płatności zmieni się,
+  a zamówienie PayU ma jeszcze status `NEW`, albo dla pozostałych otwartych zamówień PayU płatności, gdy API PayU
+  potwierdzi opłacenie jednego z jej zamówień.
 - Sekrety i tokeny OAuth nigdy nie trafiają do logów ani do danych żądań płatności.
   Komunikaty wyjątków zawierają tylko kody HTTP i kody statusu PayU.
 - Token OAuth jest przechowywany w puli cache `refberg_payu.cache` (domyślnie `cache.app`) do chwili tuż przed wygaśnięciem.
