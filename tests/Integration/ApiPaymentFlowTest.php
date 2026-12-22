@@ -4,8 +4,11 @@ declare(strict_types=1);
 
 namespace Tests\Refberg\SyliusPayUPlugin\Integration;
 
+use PHPUnit\Framework\Attributes\TestWith;
+use Refberg\SyliusPayUPlugin\Payment\PaymentDetails;
 use Sylius\Component\Payment\Model\PaymentRequestInterface;
 use Symfony\Component\HttpFoundation\Response;
+use Tests\Refberg\SyliusPayUPlugin\Support\FakePayU;
 use function json_encode;
 use function ksort;
 use const JSON_THROW_ON_ERROR;
@@ -95,6 +98,33 @@ final class ApiPaymentFlowTest extends IntegrationTestCase
         $payment = $this->reloadPayment($payment);
         self::assertSame('processing', $payment->getState());
         self::assertSame(self::METHOD_CODE, $payment->getMethod()?->getCode());
+    }
+
+    #[TestWith([self::METHOD_CODE])]
+    #[TestWith(['BANK_TRANSFER'])]
+    public function test_status_requested_with_another_method_restores_the_paid_method(string $switchedTo): void
+    {
+        $payment = $this->createPlacedOrder();
+        $payu = $payment->getMethod();
+        self::assertNotNull($payu);
+        $payment->setMethod($this->createPayUMethod('PAYU2', FakePayU::POS_ID, FakePayU::SECOND_KEY));
+        $this->em()->flush();
+        $this->payInShop();
+        $orderId = $this->payu->lastOrderId();
+        $this->payu->setOrderStatus($orderId, 'COMPLETED');
+        $payment = $this->reloadPayment($payment);
+        $payment->setMethod(self::METHOD_CODE === $switchedTo ? $this->em()->find($payu::class, $payu->getId()) : $this->createBankTransferMethod($payment));
+        $this->em()->flush();
+
+        $created = $this->postPaymentRequest(['paymentId' => $payment->getId(), 'paymentMethodCode' => self::METHOD_CODE, 'action' => 'status']);
+
+        self::assertSame(Response::HTTP_CREATED, $this->client->getResponse()->getStatusCode(), (string) $this->client->getResponse()->getContent());
+        self::assertSame(PaymentRequestInterface::STATE_COMPLETED, $created['state']);
+        $payment = $this->reloadPayment($payment);
+        self::assertSame('completed', $payment->getState());
+        self::assertSame('PAYU2', $payment->getMethod()?->getCode());
+        self::assertSame([['type' => PaymentDetails::WARNING_PAYMENT_METHOD_CHANGED, 'order_id' => $orderId]], PaymentDetails::of($payment)->warnings());
+        self::assertSame(PaymentRequestInterface::STATE_COMPLETED, $this->paymentRequests(PaymentRequestInterface::ACTION_STATUS)[0]->getState());
     }
 
     public function test_refund_action_is_not_available_to_shop_api_clients(): void
