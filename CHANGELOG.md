@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.1.2 (2026-12-22)
+
 ### Changed
 
 - New optional last constructor arguments: `StatusPaymentRequestHandler` (`PayUClientInterface`) and `NotifyPaymentRequestHandler` (`PaymentMethodRepositoryInterface`, `PayUClientInterface`); without the client the other open PayU orders are not cancelled.
