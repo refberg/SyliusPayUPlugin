@@ -674,6 +674,23 @@ final class ShopPaymentFlowTest extends IntegrationTestCase
         );
     }
 
+    public function test_return_from_payu_completes_the_payment_paid_with_the_older_order_when_reading_the_newer_one_fails(): void
+    {
+        [$payment, $paidOrderId, $newerOrderId] = $this->createPaymentWithTwoPayUOrders('same method after a switch');
+        $this->payu->setOrderStatus($paidOrderId, 'COMPLETED');
+        $this->payu->failNextRequest(503, pathPattern: '#/orders/' . $newerOrderId . '$#', method: 'GET');
+
+        $this->client->request('GET', (string) parse_url($this->payu->order($newerOrderId)['continueUrl'], PHP_URL_PATH));
+
+        self::assertTrue($this->client->getResponse()->isRedirect());
+        $payment = $this->reloadPayment($payment);
+        self::assertSame('completed', $payment->getState());
+        $details = PaymentDetails::of($payment);
+        self::assertSame($paidOrderId, $details->getCompletedOrderId());
+        self::assertSame('CANCELED', $details->getOrderStatus($newerOrderId));
+        self::assertSame(PaymentRequestInterface::STATE_FAILED, $this->paymentRequests(PaymentRequestInterface::ACTION_STATUS)[0]->getState());
+    }
+
     #[TestWith(['PENDING'])]
     #[TestWith(['WAITING_FOR_CONFIRMATION'])]
     public function test_paid_order_cancels_the_other_payu_order_in_progress(string $otherOrderStatus): void

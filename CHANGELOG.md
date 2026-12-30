@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- The status check continues with the older open PayU orders of the payment when reading a newer one fails with an API error; before, a paid older order waited for its notification.
+
 ## 1.1.2 (2026-12-22)
 
 ### Changed

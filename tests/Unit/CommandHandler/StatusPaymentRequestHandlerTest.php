@@ -7,6 +7,9 @@ namespace Tests\Refberg\SyliusPayUPlugin\Unit\CommandHandler;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Refberg\SyliusPayUPlugin\Api\Exception\PayUApiException;
+use Refberg\SyliusPayUPlugin\Api\Exception\PayUAuthenticationException;
+use Refberg\SyliusPayUPlugin\Api\Exception\PayUException;
+use Refberg\SyliusPayUPlugin\Api\Exception\PayUTransportException;
 use Refberg\SyliusPayUPlugin\Api\Model\PayUOrder;
 use Refberg\SyliusPayUPlugin\Api\PayUClientInterface;
 use Refberg\SyliusPayUPlugin\Command\StatusPaymentRequest;
@@ -15,6 +18,7 @@ use Refberg\SyliusPayUPlugin\Config\CredentialsResolver;
 use Refberg\SyliusPayUPlugin\Config\PayUCredentials;
 use Refberg\SyliusPayUPlugin\Payment\PaymentDetails;
 use Refberg\SyliusPayUPlugin\Payment\PaymentLockerInterface;
+use Refberg\SyliusPayUPlugin\Payment\PaymentStateApplier;
 use Refberg\SyliusPayUPlugin\Payment\PaymentStateApplierInterface;
 use Refberg\SyliusPayUPlugin\Payment\PaymentSynchronizerInterface;
 use Refberg\SyliusPayUPlugin\PayUGateway;
@@ -100,6 +104,66 @@ final class StatusPaymentRequestHandlerTest extends TestCase
         self::assertSame(PaymentRequestInterface::STATE_PROCESSING, $capture->getState());
         self::assertSame('warning', $logger->records[0]['level'] ?? null);
         self::assertSame(['payment_id' => 42, 'reason' => 'Retrieving PayU order failed (HTTP 503).'], $logger->records[0]['context']);
+    }
+
+    #[TestWith([new PayUApiException('failed', 503)])]
+    #[TestWith([new PayUAuthenticationException('failed')])]
+    public function test_older_paid_order_completes_the_payment_when_reading_the_newest_one_fails(PayUException $exception): void
+    {
+        $method = self::payuMethod();
+        $payment = self::payment($method, ['ORDER1', 'ORDER2']);
+        $otherMethod = new PaymentMethod();
+        $otherMethod->setCode('BANK_TRANSFER');
+        $payment->setMethod($otherMethod);
+        $capture = self::request($payment, $method, PaymentRequestInterface::ACTION_CAPTURE, PaymentRequestInterface::STATE_PROCESSING, 'ORDER1');
+        $newestCapture = self::request($payment, $method, PaymentRequestInterface::ACTION_CAPTURE, PaymentRequestInterface::STATE_PROCESSING, 'ORDER2');
+        $statusRequest = self::request($payment, $method, PaymentRequestInterface::ACTION_STATUS, PaymentRequestInterface::STATE_NEW, null);
+        $synchronizer = self::createStub(PaymentSynchronizerInterface::class);
+        $synchronizer->method('synchronize')->willReturnCallback(static fn (PaymentInterface $synchronized, string $orderId): string => 'ORDER2' === $orderId
+            ? throw $exception
+            : (new PaymentStateApplier(new PaymentStateMachine()))->apply($synchronized, new PayUOrder($orderId, null, PayUOrder::STATUS_COMPLETED, 1500, 'PLN', null)));
+
+        $this->invoke($statusRequest, [$capture, $newestCapture, $statusRequest], $synchronizer);
+
+        self::assertSame(PaymentInterface::STATE_COMPLETED, $payment->getState());
+        self::assertSame('ORDER1', PaymentDetails::of($payment)->getCompletedOrderId());
+        self::assertSame($method, $payment->getMethod());
+        self::assertSame(PaymentRequestInterface::STATE_COMPLETED, $capture->getState());
+        self::assertSame(PaymentRequestInterface::STATE_PROCESSING, $newestCapture->getState());
+        self::assertSame(PaymentRequestInterface::STATE_FAILED, $statusRequest->getState());
+        self::assertSame(['error' => 'failed'], $statusRequest->getResponseData());
+    }
+
+    /**
+     * @param list<string> $expectedChecks
+     */
+    #[TestWith([new PayUApiException('ORDER3 failed', 503), ['ORDER3', 'ORDER2', 'ORDER1'], 'ORDER3 failed'])]
+    #[TestWith([new PayUTransportException('unreachable'), ['ORDER3'], 'unreachable'])]
+    public function test_only_an_unreachable_payu_stops_the_check_and_the_first_error_is_reported(PayUException $exception, array $expectedChecks, string $expectedReason): void
+    {
+        $method = self::payuMethod();
+        $payment = self::payment($method, ['ORDER1', 'ORDER2', 'ORDER3']);
+        $statusRequest = self::request($payment, $method, PaymentRequestInterface::ACTION_STATUS, PaymentRequestInterface::STATE_NEW, null);
+        $checked = [];
+        $synchronizer = self::createStub(PaymentSynchronizerInterface::class);
+        $synchronizer->method('synchronize')->willReturnCallback(static function (PaymentInterface $synchronized, string $orderId) use (&$checked, $exception): string {
+            $checked[] = $orderId;
+
+            throw 'ORDER3' === $orderId ? $exception : new PayUApiException($orderId . ' failed', 404);
+        });
+        $logger = new MemoryLogger();
+
+        $this->invoke($statusRequest, [$statusRequest], $synchronizer, $logger);
+
+        self::assertSame($expectedChecks, $checked);
+        self::assertSame(PaymentRequestInterface::STATE_FAILED, $statusRequest->getState());
+        self::assertSame(['error' => $expectedReason], $statusRequest->getResponseData());
+        self::assertSame([[
+            'level' => 'warning',
+            'message' => 'Could not check PayU order status.',
+            'context' => ['payment_id' => 42, 'reason' => $expectedReason],
+        ]], $logger->records);
+        self::assertSame(PaymentInterface::STATE_NEW, $payment->getState());
     }
 
     public function test_paid_method_is_restored_when_reading_an_older_order_fails(): void
