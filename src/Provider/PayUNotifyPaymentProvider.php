@@ -52,8 +52,8 @@ final readonly class PayUNotifyPaymentProvider implements NotifyPaymentProviderI
     {
         try {
             $credentials = $this->credentialsResolver->resolve($paymentMethod);
-        } catch (InvalidConfigurationException) {
-            throw new ServiceUnavailableHttpException(null, 'PayU payment method is not configured.');
+        } catch (InvalidConfigurationException $exception) {
+            throw new ServiceUnavailableHttpException(null, 'PayU payment method is not configured.', $exception);
         }
 
         $notification = $this->notificationParser->parse($request->getContent(), $request->headers->all(), $credentials);

@@ -65,10 +65,10 @@ final readonly class AccessTokenProvider implements AccessTokenProviderInterface
 
             $statusCode = $response->getStatusCode();
             $data = 200 === $statusCode ? $response->toArray(false) : [];
-        } catch (TransportExceptionInterface) {
-            throw new PayUTransportException('Could not reach PayU OAuth endpoint.');
-        } catch (HttpClientExceptionInterface) {
-            throw new PayUAuthenticationException('PayU OAuth endpoint returned an unreadable response.');
+        } catch (TransportExceptionInterface $exception) {
+            throw new PayUTransportException('Could not reach PayU OAuth endpoint.', previous: $exception);
+        } catch (HttpClientExceptionInterface $exception) {
+            throw new PayUAuthenticationException('PayU OAuth endpoint returned an unreadable response.', previous: $exception);
         }
 
         if (200 !== $statusCode) {
