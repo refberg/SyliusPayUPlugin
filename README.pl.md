@@ -278,7 +278,8 @@ utworzenia tego zamówienia albo PayU zwróci błąd, gdy plugin weryfikuje opł
 w logu; takie zamówienie też wymaga ręcznego zwrotu. Błąd trafia do logu także wtedy, gdy anulowanie się nie uda,
 nie zostanie potwierdzone albo nie było próbowane; plugin go nie powtarza, więc sprawdź te zamówienia w panelu PayU.
 Gdy klient zaczął już opłacać pozostałe zamówienie (`PENDING`), PayU może potwierdzić anulowanie dopiero po kilku
-sekundach (zaobserwowane w sandboxie PayU), więc ten błąd może dotyczyć zamówienia, które PayU za chwilę anuluje.
+sekundach (zaobserwowane w sandboxie PayU), więc zamówienie, które po przyjętym anulowaniu nadal jest `PENDING`, trafia
+do logu jako ostrzeżenie, a nie błąd; jeśli pozostaje otwarte, sprawdź je w panelu PayU.
 Od obu tych zasad jest jeden wyjątek: gdy szyfrowanie danych płatności w Syliusie jest wyłączone, pozostałe zamówienie
 powstało inną metodą płatności, a w szczegółach płatności nadal ma status `NEW` (np. nie udało się odczytać jego statusu
 albo nie zostało sprawdzone), przywrócenie opłaconej metody może wysłać żądanie anulowania tego zamówienia (ponownie),
@@ -374,10 +375,18 @@ administracyjnym) bez zapisu czegokolwiek; odśwież stronę i sprawdź płatno�
 Gdy płatność PayU zostanie anulowana w Syliusie (np. razem z zamówieniem), plugin anuluje w PayU wszystkie
 zamówienia tej płatności, które mogą jeszcze zostać opłacone (`DELETE /api/v2_1/orders/{orderId}`), a potem odczytuje
 zamówienie, bo PayU przyjmuje anulowanie także zamówienia już opłaconego. Jeśli PayU odmówi anulowania albo zamówienie
-nie jest potem `CANCELED` (np. zostało już opłacone), żądanie anulowania jest oznaczane jako nieudane i zapisywany
+nie jest potem ani `CANCELED`, ani `PENDING` (np. zostało już opłacone), żądanie anulowania jest oznaczane jako nieudane i zapisywany
 jest błąd w logu. Późniejsze powiadomienie COMPLETED zostaje zapisane jako ostrzeżenie, a płatność nie zostaje opłacona.
 Sylius nie ponawia nieudanego żądania anulowania automatycznie, także gdy PayU było niedostępne (timeout, HTTP 5xx);
 sprawdź wtedy zamówienie w panelu PayU.
+
+PayU może potwierdzić anulowanie zamówienia `PENDING` dopiero po kilku sekundach (zaobserwowane w sandboxie PayU).
+Żądanie anulowania zostaje wtedy w stanie `processing`, a do logu trafia ostrzeżenie, chyba że nie udało się anulować
+innego zamówienia PayU tej płatności: wtedy żądanie od razu jest oznaczane jako nieudane. Żądanie `processing` zamyka
+późniejsze powiadomienie albo sprawdzenie statusu: jako zakończone, gdy PayU anulowało zamówienie, a jako nieudane, gdy
+zostało ono opłacone (zwróć je ręcznie w panelu PayU). Jeśli kwota lub waluta płatności zmieniła się od utworzenia
+zamówienia PayU, powiadomienie albo sprawdzenie statusu zapisuje tylko błąd w logu, a żądanie pozostaje w stanie
+`processing`. Jeśli żądanie pozostaje w stanie `processing`, sprawdź zamówienie w panelu PayU.
 
 Jeśli powiadomienie PayU zmieniło stan płatności po jej wczytaniu (np. COMPLETED albo PENDING, które przenosi ją
 z `new` do `processing`), anulowanie kończy się wyjątkiem `Doctrine\ORM\OptimisticLockException` (HTTP 409 w API,

@@ -19,6 +19,7 @@ use Sylius\Bundle\PaymentBundle\Provider\PaymentRequestProviderInterface;
 use Sylius\Component\Payment\Model\PaymentInterface;
 use Sylius\Component\Payment\Model\PaymentMethodInterface;
 use Sylius\Component\Payment\Model\PaymentRequestInterface;
+use Sylius\Component\Payment\PaymentRequestTransitions;
 use Sylius\Component\Payment\Repository\PaymentMethodRepositoryInterface;
 use function implode;
 use function sprintf;
@@ -76,6 +77,7 @@ final readonly class CancelPaymentRequestHandler
         $details = PaymentDetails::of($payment);
 
         $canceled = [];
+        $unconfirmed = [];
         $errors = [];
         foreach ($details->getOpenOrderIds() as $orderId) {
             try {
@@ -86,6 +88,13 @@ final readonly class CancelPaymentRequestHandler
                 if (PayUOrder::STATUS_CANCELED === $status) {
                     $details->recordOrderStatus($orderId, PayUOrder::STATUS_CANCELED);
                     $canceled[] = $orderId;
+
+                    continue;
+                }
+                if (PayUOrder::STATUS_PENDING === $status) {
+                    $details->recordOrderStatus($orderId, PayUOrder::STATUS_PENDING);
+                    $unconfirmed[] = $orderId;
+                    $this->logUnconfirmedCancel($payment, $orderId);
 
                     continue;
                 }
@@ -106,6 +115,13 @@ final readonly class CancelPaymentRequestHandler
 
         if ([] !== $errors) {
             $this->failRequest($paymentRequest, implode(' ', $errors));
+
+            return;
+        }
+
+        if ([] !== $unconfirmed) {
+            $paymentRequest->setResponseData(['canceled_order_ids' => $canceled, 'unconfirmed_order_ids' => $unconfirmed]);
+            $this->transitionRequest($paymentRequest, PaymentRequestTransitions::TRANSITION_PROCESS);
 
             return;
         }

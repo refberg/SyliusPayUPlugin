@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 1.1.3 (2026-12-30)
+
+### Fixed
+
+- The status check continues with the older open PayU orders of the payment when reading a newer one fails with an API error; before, a paid older order waited for its notification.
+- A PayU order that is still `PENDING` right after PayU accepted its cancellation is logged as a warning, not an error, because PayU may confirm the cancellation a few seconds later. When a payment is cancelled in Sylius, the cancel payment request of such an order stays `processing` (unless cancelling another PayU order of the payment failed), and a later notification or status check marks it as `completed` (PayU order `CANCELED`) or `failed` (`COMPLETED`); if the payment amount or currency has changed since the PayU order was created, it stays `processing` and an error is logged. In 1.1.2 it was marked as failed at once.
+
 ## 1.1.2 (2026-12-22)
 
 ### Changed

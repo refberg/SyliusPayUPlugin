@@ -278,7 +278,8 @@ order was created, or PayU returns an error while the plugin verifies the paid o
 order needs a manual refund too. An error is also logged when the cancellation fails, is not confirmed or was not
 attempted; it is not repeated, so check those orders in the PayU panel.
 When the customer has already started to pay the other order (`PENDING`), PayU may confirm the cancellation only after
-a few seconds (seen in the PayU sandbox), so this error may be logged for an order that PayU cancels a moment later.
+a few seconds (seen in the PayU sandbox), so an order that is still `PENDING` after an accepted cancellation is logged
+as a warning, not an error; check it in the PayU panel if it stays open.
 There is one exception to both rules: when the encryption of payment data is disabled in Sylius, the other order was
 created with another payment method and it is still `NEW` in the payment details (for example because its status could
 not be read or it was not checked), restoring the paid method may send a cancel request for that order (again), even if
@@ -372,10 +373,17 @@ in the API, an error page in the admin panel) without saving anything; reload th
 
 When a PayU payment is cancelled in Sylius (for example when the order is cancelled), the plugin cancels every
 PayU order of that payment that may still be paid (`DELETE /api/v2_1/orders/{orderId}`) and then reads the order
-back, because PayU accepts the cancel of an already paid order too. If PayU refuses the cancel or the order is not
-`CANCELED` afterwards (for example it was already paid), the cancel payment request is marked as failed and an error
+back, because PayU accepts the cancel of an already paid order too. If PayU refuses the cancel or the order is neither
+`CANCELED` nor `PENDING` afterwards (for example it was already paid), the cancel payment request is marked as failed and an error
 is logged; the later COMPLETED notification is recorded as a warning and the payment is not completed. Sylius does not retry a failed
 cancel request automatically, also when PayU was unavailable (timeout, HTTP 5xx); check the order in the PayU panel.
+
+PayU may confirm the cancellation of a `PENDING` order only after a few seconds (seen in the PayU sandbox). The cancel
+payment request then stays `processing` and a warning is logged, unless cancelling another PayU order of that payment
+failed: the request is then marked as failed at once. A later notification or status check closes a `processing` request:
+as completed when PayU canceled the order, as failed when the order was paid (refund it manually in the PayU panel).
+If the payment amount or currency has changed since the PayU order was created, the notification or status check only
+logs an error and the request stays `processing`. If the request stays `processing`, check the order in the PayU panel.
 
 If a PayU notification changed the payment state after the payment was loaded (for example COMPLETED, or PENDING
 moving it from `new` to `processing`), the cancellation fails with `Doctrine\ORM\OptimisticLockException` (HTTP 409 in the

@@ -7,6 +7,7 @@ namespace Refberg\SyliusPayUPlugin\CommandHandler;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use Refberg\SyliusPayUPlugin\Api\Exception\PayUException;
+use Refberg\SyliusPayUPlugin\Api\Exception\PayUTransportException;
 use Refberg\SyliusPayUPlugin\Api\PayUClientInterface;
 use Refberg\SyliusPayUPlugin\Command\StatusPaymentRequest;
 use Refberg\SyliusPayUPlugin\Config\CredentialsResolverInterface;
@@ -55,6 +56,7 @@ final readonly class StatusPaymentRequestHandler
         $paymentRequest = $this->paymentRequestProvider->provide($command);
         $payment = self::corePayment($paymentRequest);
         $paid = null;
+        $firstError = null;
 
         try {
             $method = $paymentRequest->getMethod();
@@ -76,11 +78,23 @@ final readonly class StatusPaymentRequestHandler
 
                     continue;
                 }
-                if (PaymentStateApplierInterface::RESULT_COMPLETED === $this->synchronizer->synchronize($payment, $orderId, $orderCredentials)) {
-                    $paid = [$orderMethod, $orderId];
+
+                try {
+                    if (PaymentStateApplierInterface::RESULT_COMPLETED === $this->synchronizer->synchronize($payment, $orderId, $orderCredentials)) {
+                        $paid = [$orderMethod, $orderId];
+                    }
+                } catch (PayUException $exception) {
+                    $firstError ??= $exception;
+                    // Every further timeout would keep the payment locked longer.
+                    if ($exception instanceof PayUTransportException) {
+                        break;
+                    }
                 }
             }
             $this->closeCaptureRequests($this->paymentRequestRepository, $payment);
+            if ($firstError instanceof PayUException) {
+                throw $firstError;
+            }
         } catch (PayUException|InvalidConfigurationException $exception) {
             $this->logger->warning('Could not check PayU order status.', [
                 'payment_id' => $payment->getId(),

@@ -46,19 +46,60 @@ final class CancelPaymentRequestHandlerTest extends TestCase
         self::assertSame('error', $logger->records[0]['level'] ?? null);
     }
 
-    public function test_order_that_is_not_canceled_after_the_cancel_fails_the_request(): void
+    #[TestWith([PayUOrder::STATUS_NEW])]
+    #[TestWith([PayUOrder::STATUS_WAITING_FOR_CONFIRMATION])]
+    #[TestWith([PayUOrder::STATUS_COMPLETED])]
+    public function test_order_that_is_not_canceled_after_the_cancel_fails_the_request(string $status): void
     {
+        $reason = 'PayU order "ORDER1" is "' . $status . '" after the cancel request.';
         $client = self::createStub(PayUClientInterface::class);
-        $client->method('retrieveOrder')->willReturn(self::order('ORDER1', PayUOrder::STATUS_NEW));
+        $client->method('retrieveOrder')->willReturn(self::order('ORDER1', $status));
         $logger = new MemoryLogger();
 
         [$payment, $request] = $this->handle($client, ['ORDER1'], $logger);
 
         self::assertSame(PaymentRequestInterface::STATE_FAILED, $request->getState());
-        self::assertSame(['error' => 'PayU order "ORDER1" is "NEW" after the cancel request.'], $request->getResponseData());
+        self::assertSame(['error' => $reason], $request->getResponseData());
         self::assertSame(PayUOrder::STATUS_NEW, PaymentDetails::of($payment)->getOrderStatus('ORDER1'));
         self::assertSame('error', $logger->records[0]['level'] ?? null);
-        self::assertSame(['payment_id' => 42, 'payu_order_id' => 'ORDER1', 'reason' => 'PayU order "ORDER1" is "NEW" after the cancel request.'], $logger->records[0]['context']);
+        self::assertSame(['payment_id' => 42, 'payu_order_id' => 'ORDER1', 'reason' => $reason], $logger->records[0]['context']);
+    }
+
+    public function test_order_still_pending_after_the_cancel_leaves_the_request_processing(): void
+    {
+        $client = self::createStub(PayUClientInterface::class);
+        $client->method('retrieveOrder')->willReturnCallback(static fn (PayUCredentials $credentials, string $orderId): PayUOrder => self::order(
+            $orderId,
+            'ORDER2' === $orderId ? PayUOrder::STATUS_PENDING : PayUOrder::STATUS_CANCELED,
+        ));
+        $logger = new MemoryLogger();
+
+        [$payment, $request] = $this->handle($client, ['ORDER1', 'ORDER2'], $logger);
+
+        self::assertSame(PaymentRequestInterface::STATE_PROCESSING, $request->getState());
+        self::assertSame(['canceled_order_ids' => ['ORDER1'], 'unconfirmed_order_ids' => ['ORDER2']], $request->getResponseData());
+        $details = PaymentDetails::of($payment);
+        self::assertSame(PayUOrder::STATUS_PENDING, $details->getOrderStatus('ORDER2'));
+        self::assertSame(PayUOrder::STATUS_CANCELED, $details->getOrderStatus('ORDER1'));
+        self::assertSame([[
+            'level' => 'warning',
+            'message' => 'PayU accepted the cancel request but has not confirmed it yet; check the order in the PayU panel if it stays open.',
+            'context' => ['payment_id' => 42, 'payu_order_id' => 'ORDER2', 'payu_status' => 'PENDING'],
+        ]], $logger->records);
+    }
+
+    public function test_error_for_one_order_fails_the_request_when_another_one_is_still_pending(): void
+    {
+        $client = self::createStub(PayUClientInterface::class);
+        $client->method('retrieveOrder')->willReturnCallback(static fn (PayUCredentials $credentials, string $orderId): PayUOrder => 'ORDER2' === $orderId
+            ? self::order($orderId, PayUOrder::STATUS_PENDING)
+            : throw new PayUApiException('Retrieving PayU order failed (HTTP 503).', 503));
+
+        [$payment, $request] = $this->handle($client, ['ORDER1', 'ORDER2']);
+
+        self::assertSame(PaymentRequestInterface::STATE_FAILED, $request->getState());
+        self::assertSame(['error' => 'Retrieving PayU order failed (HTTP 503).'], $request->getResponseData());
+        self::assertSame(PayUOrder::STATUS_PENDING, PaymentDetails::of($payment)->getOrderStatus('ORDER2'));
     }
 
     public function test_canceled_order_is_recorded_when_another_order_of_the_payment_stays_completed(): void
