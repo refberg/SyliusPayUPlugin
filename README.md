@@ -43,6 +43,9 @@ fail with HTTP 500 (`NonUniqueResultException` in Sylius); before 2.2.10, Sylius
 `refund` payment request action. Use the latest 2.2.x or 2.3.x release: older releases have known security
 vulnerabilities (Composer refuses to install them unless you disable its security blocking).
 
+As of 2026-12-30, Composer cannot make a new installation on Symfony 6.4 either, unless its security blocking is
+disabled: the API Platform releases that support Symfony 6.4 have known vulnerabilities. Use Symfony 7.4 or newer.
+
 API Platform 5.1 is not supported yet: with Sylius 2.3.5, the API Platform alias
 `ApiPlatform\Metadata\UriVariablesFromIriInterface` points to a Sylius class that does not implement that interface,
 and with Sylius 2.3.6 the same happens when `api-platform/metadata` 5.1 is installed with `api-platform/symfony` 5.0.
@@ -399,7 +402,8 @@ refund to PayU. Partial refunds only show up in the payment details, because Syl
   while the PayU order is still `NEW`, or for the other open PayU orders of a payment after the PayU API confirmed that
   one of its orders is paid.
 - Secrets and OAuth tokens are never logged or put into payment request data.
-  Exception messages contain only HTTP and PayU status codes.
+  Exception messages contain only HTTP and PayU status codes. The previous exception can add
+  the network or JSON error with the URL, or the payment method code and the name of a missing or invalid setting.
 - The OAuth token is cached in the `refberg_payu.cache` pool (by default `cache.app`) until shortly before it expires.
 - PayU traffic goes through the `refberg_payu.http_client` service (an alias of `http_client`).
   You can override it, for example to use a proxy.

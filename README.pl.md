@@ -43,6 +43,9 @@ z `doctrine/orm` 3.7+, z którym anulowanie żądania płatności kończy się b
 `refund` żądania płatności. Używaj najnowszego wydania 2.2.x lub 2.3.x: starsze wydania mają znane podatności
 (Composer odmawia ich instalacji, jeśli nie wyłączysz blokady bezpieczeństwa).
 
+Stan na 2026-12-30: Composer nie wykona też nowej instalacji na Symfony 6.4 bez wyłączenia blokady bezpieczeństwa, bo
+wydania API Platform obsługujące Symfony 6.4 mają znane podatności. Używaj Symfony 7.4 lub nowszego.
+
 API Platform 5.1 nie jest jeszcze obsługiwane: z Syliusem 2.3.5 alias API Platform
 `ApiPlatform\Metadata\UriVariablesFromIriInterface` wskazuje klasę Syliusa, która nie implementuje tego interfejsu,
 a z Syliusem 2.3.6 dzieje się to samo, gdy `api-platform/metadata` 5.1 jest zainstalowane z `api-platform/symfony` 5.0.
@@ -400,7 +403,8 @@ wysyłany kolejny zwrot. Zwroty częściowe są widoczne tylko w szczegółach p
   a zamówienie PayU ma jeszcze status `NEW`, albo dla pozostałych otwartych zamówień PayU płatności, gdy API PayU
   potwierdzi opłacenie jednego z jej zamówień.
 - Sekrety i tokeny OAuth nigdy nie trafiają do logów ani do danych żądań płatności.
-  Komunikaty wyjątków zawierają tylko kody HTTP i kody statusu PayU.
+  Komunikaty wyjątków zawierają tylko kody HTTP i kody statusu PayU. Poprzedni wyjątek może dodać
+  błąd sieci lub JSON z adresem URL albo kod metody płatności i nazwę brakującego lub błędnego ustawienia.
 - Token OAuth jest przechowywany w puli cache `refberg_payu.cache` (domyślnie `cache.app`) do chwili tuż przed wygaśnięciem.
 - Ruch do PayU przechodzi przez serwis `refberg_payu.http_client` (alias `http_client`).
   Można go nadpisać, np. aby użyć proxy.
