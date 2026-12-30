@@ -24,6 +24,7 @@ use Sylius\Component\Payment\Repository\PaymentRequestRepositoryInterface;
 use function array_shift;
 use function array_slice;
 use function in_array;
+use function is_array;
 use function is_string;
 use function sprintf;
 
@@ -57,9 +58,10 @@ trait PaymentRequestHandlerTrait
 
     /**
      * Sylius reuses a capture request that is not final, so a finished PayU order would send the customer back to a dead redirect URL.
+     * Cancel requests that waited for PayU to confirm the cancellation are closed too.
      *
      * @param PaymentRequestRepositoryInterface<PaymentRequestInterface>|null $paymentRequestRepository
-     * @param string|null $orderId null closes the capture requests of every PayU order with a final status
+     * @param string|null $orderId null closes the capture requests of every PayU order with a final status; cancel requests are not limited to this order
      */
     private function closeCaptureRequests(?PaymentRequestRepositoryInterface $paymentRequestRepository, PaymentInterface $payment, ?string $orderId = null): void
     {
@@ -68,12 +70,18 @@ trait PaymentRequestHandlerTrait
         }
 
         $details = PaymentDetails::of($payment);
-        foreach ($paymentRequestRepository->findByPaymentIdAndStates($payment->getId(), [PaymentRequestInterface::STATE_PROCESSING]) as $captureRequest) {
-            $captureOrderId = $captureRequest->getResponseData()['order_id'] ?? null;
+        foreach ($paymentRequestRepository->findByPaymentIdAndStates($payment->getId(), [PaymentRequestInterface::STATE_PROCESSING]) as $openRequest) {
+            if (PaymentRequestInterface::ACTION_CANCEL === $openRequest->getAction()) {
+                $this->closeCancelRequest($openRequest, $details);
+
+                continue;
+            }
+
+            $captureOrderId = $openRequest->getResponseData()['order_id'] ?? null;
             if (
                 !is_string($captureOrderId) ||
                 (null !== $orderId && $orderId !== $captureOrderId) ||
-                !in_array($captureRequest->getAction(), [PaymentRequestInterface::ACTION_CAPTURE, PaymentRequestInterface::ACTION_AUTHORIZE], true)
+                !in_array($openRequest->getAction(), [PaymentRequestInterface::ACTION_CAPTURE, PaymentRequestInterface::ACTION_AUTHORIZE], true)
             ) {
                 continue;
             }
@@ -84,9 +92,45 @@ trait PaymentRequestHandlerTrait
                 default => null,
             };
             if (null !== $transition) {
-                $this->transitionRequest($captureRequest, $transition);
+                $this->transitionRequest($openRequest, $transition);
             }
         }
+    }
+
+    private function closeCancelRequest(PaymentRequestInterface $cancelRequest, PaymentDetails $details): void
+    {
+        $responseData = $cancelRequest->getResponseData();
+        $canceled = $responseData['canceled_order_ids'] ?? null;
+        $unconfirmed = $responseData['unconfirmed_order_ids'] ?? null;
+        if (!is_array($canceled) || !is_array($unconfirmed)) {
+            return;
+        }
+
+        $open = false;
+        foreach ($unconfirmed as $orderId) {
+            $status = is_string($orderId) ? $details->getOrderStatus($orderId) : null;
+            if (is_string($orderId) && PayUOrder::STATUS_COMPLETED === $status) {
+                $this->failRequest($cancelRequest, sprintf('PayU order "%s" is "%s" after the cancel request.', $orderId, $status));
+
+                return;
+            }
+            if (PayUOrder::STATUS_CANCELED !== $status) {
+                $open = true;
+            }
+        }
+
+        if (!$open) {
+            $this->completeRequest($cancelRequest, ['canceled_order_ids' => [...$canceled, ...$unconfirmed]]);
+        }
+    }
+
+    private function logUnconfirmedCancel(PaymentInterface $payment, string $orderId): void
+    {
+        $this->logger->warning('PayU accepted the cancel request but has not confirmed it yet; check the order in the PayU panel if it stays open.', [
+            'payment_id' => $payment->getId(),
+            'payu_order_id' => $orderId,
+            'payu_status' => PayUOrder::STATUS_PENDING,
+        ]);
     }
 
     /**
@@ -144,6 +188,7 @@ trait PaymentRequestHandlerTrait
             $status = null;
             $reason = null;
             $unreachable = false;
+            $unconfirmed = false;
 
             try {
                 $credentials = $credentialsResolver->resolve($this->orderMethod($paymentMethodRepository, PaymentDetails::of($payment), $orderId, $fallback));
@@ -151,11 +196,12 @@ trait PaymentRequestHandlerTrait
                 if (!PayUOrder::isFinalStatus($status)) {
                     $client->cancelOrder($credentials, $orderId);
                     $status = $client->retrieveOrder($credentials, $orderId)->status;
+                    $unconfirmed = PayUOrder::STATUS_PENDING === $status;
                 }
 
                 if (PayUOrder::STATUS_COMPLETED === $status) {
                     $synchronizer->synchronize($payment, $orderId, $credentials);
-                } elseif (PayUOrder::STATUS_CANCELED !== $status) {
+                } elseif (!$unconfirmed && PayUOrder::STATUS_CANCELED !== $status) {
                     $reason = sprintf('PayU order "%s" is "%s" after the cancel request.', $orderId, $status);
                 }
             } catch (PayUException|InvalidConfigurationException $exception) {
@@ -167,6 +213,9 @@ trait PaymentRequestHandlerTrait
                 $details = PaymentDetails::of($payment);
                 $details->recordOrderStatus($orderId, $status);
                 $details->save();
+            }
+            if ($unconfirmed) {
+                $this->logUnconfirmedCancel($payment, $orderId);
             }
             if (null === $reason) {
                 continue;

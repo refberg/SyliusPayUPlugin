@@ -392,6 +392,70 @@ final class NotifyPaymentRequestHandlerTest extends TestCase
         self::assertSame(PaymentRequestInterface::STATE_PROCESSING, $refund->getState());
     }
 
+    /**
+     * @param list<string> $unconfirmedOrderIds
+     * @param array<string, mixed> $responseData
+     */
+    #[TestWith([['ORDER1'], 'CANCELED', PaymentRequestInterface::STATE_COMPLETED, ['canceled_order_ids' => ['ORDER3', 'ORDER1']]])]
+    #[TestWith([['ORDER2', 'ORDER1'], 'COMPLETED', PaymentRequestInterface::STATE_FAILED, ['error' => 'PayU order "ORDER1" is "COMPLETED" after the cancel request.']])]
+    #[TestWith([['ORDER2', 'ORDER1'], 'CANCELED', PaymentRequestInterface::STATE_PROCESSING, ['canceled_order_ids' => ['ORDER3'], 'unconfirmed_order_ids' => ['ORDER2', 'ORDER1']]])]
+    #[TestWith([['ORDER1'], 'PENDING', PaymentRequestInterface::STATE_PROCESSING, ['canceled_order_ids' => ['ORDER3'], 'unconfirmed_order_ids' => ['ORDER1']]])]
+    public function test_cancel_request_is_closed_when_payu_finishes_its_unconfirmed_orders(array $unconfirmedOrderIds, string $notifiedStatus, string $expectedState, array $responseData): void
+    {
+        $synchronizer = self::createStub(PaymentSynchronizerInterface::class);
+        $synchronizer->method('synchronize')->willReturnCallback(static function (Payment $payment, string $orderId) use ($notifiedStatus): string {
+            $details = PaymentDetails::of($payment);
+            $details->recordOrderStatus($orderId, $notifiedStatus);
+            $details->save();
+
+            return PaymentStateApplierInterface::RESULT_UNCHANGED;
+        });
+        $method = self::payuMethod();
+        $payment = self::openPayment($method, ['ORDER2']);
+        $payment->setState(PaymentInterface::STATE_CANCELLED);
+        $cancel = self::processingRequest($payment, $method, PaymentRequestInterface::ACTION_CANCEL, null);
+        $cancel->setResponseData(['canceled_order_ids' => ['ORDER3'], 'unconfirmed_order_ids' => $unconfirmedOrderIds]);
+        $capture = self::processingRequest($payment, $method, PaymentRequestInterface::ACTION_CAPTURE, 'ORDER1');
+        $repository = self::createStub(PaymentRequestRepositoryInterface::class);
+        $repository->method('findByPaymentIdAndStates')->willReturn([$cancel, $capture]);
+        [$handler] = $this->handler($synchronizer, self::orderBody('ORDER1'), method: $method, payment: $payment, paymentRequestRepository: $repository);
+
+        $handler(new NotifyPaymentRequest(self::HASH));
+
+        self::assertSame($expectedState, $cancel->getState());
+        self::assertSame($responseData, $cancel->getResponseData());
+        self::assertSame('PENDING' === $notifiedStatus, PaymentRequestInterface::STATE_PROCESSING === $capture->getState());
+    }
+
+    #[TestWith(['CANCELED'])]
+    #[TestWith(['COMPLETED'])]
+    public function test_cancel_request_stays_processing_when_the_finished_order_has_another_amount(string $status): void
+    {
+        $client = self::createStub(PayUClientInterface::class);
+        $client->method('retrieveOrder')->willReturn(new PayUOrder('ORDER1', '000000001-42-ORDER1', $status, 1400, 'PLN', FakePayU::POS_ID));
+        $logger = new MemoryLogger();
+        $synchronizer = new PaymentSynchronizer($client, new PayUOrderValidator(), new PaymentStateApplier(new PaymentStateMachine()), $logger);
+        $method = self::payuMethod();
+        $payment = self::openPayment($method, []);
+        $payment->setState(PaymentInterface::STATE_CANCELLED);
+        $cancel = self::processingRequest($payment, $method, PaymentRequestInterface::ACTION_CANCEL, null);
+        $responseData = ['canceled_order_ids' => [], 'unconfirmed_order_ids' => ['ORDER1']];
+        $cancel->setResponseData($responseData);
+        $repository = self::createStub(PaymentRequestRepositoryInterface::class);
+        $repository->method('findByPaymentIdAndStates')->willReturn([$cancel]);
+        [$handler] = $this->handler($synchronizer, self::orderBody('ORDER1'), method: $method, payment: $payment, logger: $logger, paymentRequestRepository: $repository);
+
+        $handler(new NotifyPaymentRequest(self::HASH));
+
+        self::assertSame(PaymentRequestInterface::STATE_PROCESSING, $cancel->getState());
+        self::assertSame($responseData, $cancel->getResponseData());
+        self::assertSame([[
+            'level' => 'error',
+            'message' => 'PayU order does not match the Sylius payment; state not changed.',
+            'context' => ['payment_id' => 42, 'payu_order_id' => 'ORDER1', 'errors' => ['amount does not match']],
+        ]], $logger->records);
+    }
+
     #[TestWith(['NEW'])]
     #[TestWith(['PENDING'])]
     #[TestWith(['WAITING_FOR_CONFIRMATION'])]
@@ -440,13 +504,40 @@ final class NotifyPaymentRequestHandlerTest extends TestCase
         self::assertSame([], $logger->records);
     }
 
-    public function test_other_order_still_open_after_the_cancel_request_is_logged_and_the_next_one_is_cancelled(): void
+    #[TestWith(['NEW'])]
+    #[TestWith(['WAITING_FOR_CONFIRMATION'])]
+    public function test_other_order_still_open_after_the_cancel_request_is_logged_and_the_next_one_is_cancelled(string $status): void
+    {
+        [$payment, $logger] = $this->payFirstOrder(['ORDER2', 'ORDER3'], ['GET ORDER3' => ['PENDING', $status], 'GET ORDER2' => ['NEW', 'CANCELED']]);
+
+        self::assertSame($status, PaymentDetails::of($payment)->getOrderStatus('ORDER3'));
+        self::assertSame('CANCELED', PaymentDetails::of($payment)->getOrderStatus('ORDER2'));
+        self::assertSame([self::cancelError('ORDER3', $status, 'PayU order "ORDER3" is "' . $status . '" after the cancel request.')], $logger->records);
+    }
+
+    public function test_other_order_still_pending_after_the_cancel_request_is_only_a_warning_and_the_next_one_is_cancelled(): void
     {
         [$payment, $logger] = $this->payFirstOrder(['ORDER2', 'ORDER3'], ['GET ORDER3' => ['NEW', 'PENDING'], 'GET ORDER2' => ['NEW', 'CANCELED']]);
 
         self::assertSame('PENDING', PaymentDetails::of($payment)->getOrderStatus('ORDER3'));
         self::assertSame('CANCELED', PaymentDetails::of($payment)->getOrderStatus('ORDER2'));
-        self::assertSame([self::cancelError('ORDER3', 'PENDING', 'PayU order "ORDER3" is "PENDING" after the cancel request.')], $logger->records);
+        self::assertSame([[
+            'level' => 'warning',
+            'message' => 'PayU accepted the cancel request but has not confirmed it yet; check the order in the PayU panel if it stays open.',
+            'context' => ['payment_id' => 42, 'payu_order_id' => 'ORDER3', 'payu_status' => 'PENDING'],
+        ]], $logger->records);
+    }
+
+    /**
+     * @param array<string, list<string|PayUException>> $answers
+     */
+    #[TestWith([['GET ORDER2' => ['PENDING'], 'DELETE ORDER2' => [new PayUApiException('failed', 503)]]])]
+    #[TestWith([['GET ORDER2' => ['PENDING', new PayUApiException('failed', 503)]]])]
+    public function test_payu_error_for_a_pending_order_is_not_taken_for_an_unconfirmed_cancel(array $answers): void
+    {
+        [, $logger] = $this->payFirstOrder(['ORDER2'], $answers);
+
+        self::assertSame([self::cancelError('ORDER2', 'PENDING', 'failed')], $logger->records);
     }
 
     #[TestWith([new PayUApiException('failed', 503)])]

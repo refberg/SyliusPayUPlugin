@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tests\Refberg\SyliusPayUPlugin\Integration;
 
 use Doctrine\ORM\OptimisticLockException;
+use PHPUnit\Framework\Attributes\TestWith;
 use Refberg\SyliusPayUPlugin\Api\Model\RefundCreated;
 use Refberg\SyliusPayUPlugin\Payment\PaymentDetails;
 use Sylius\Abstraction\StateMachine\StateMachineInterface;
@@ -14,6 +15,7 @@ use Sylius\Component\Payment\Model\PaymentRequestInterface;
 use Sylius\Component\Payment\PaymentTransitions;
 use Symfony\Component\HttpFoundation\Response;
 use Tests\Refberg\SyliusPayUPlugin\Support\FakePayU;
+use function array_column;
 use function count;
 use function json_encode;
 use const JSON_THROW_ON_ERROR;
@@ -42,6 +44,42 @@ final class CancelAndExternalRefundTest extends IntegrationTestCase
         // The late CANCELED notification changes nothing.
         self::assertSame(Response::HTTP_OK, $this->notifyOrder($orderId)->getStatusCode());
         self::assertSame('cancelled', $this->reloadPayment($payment)->getState());
+    }
+
+    /**
+     * @param list<string> $warnings
+     */
+    #[TestWith(['notification', 'CANCELED', PaymentRequestInterface::STATE_COMPLETED, []])]
+    #[TestWith(['notification', 'COMPLETED', PaymentRequestInterface::STATE_FAILED, [PaymentDetails::WARNING_LATE_PAYMENT]])]
+    #[TestWith(['status', 'CANCELED', PaymentRequestInterface::STATE_COMPLETED, []])]
+    public function test_cancel_of_a_pending_payu_order_is_closed_when_payu_finishes_the_order(string $checkedBy, string $finalStatus, string $expectedState, array $warnings): void
+    {
+        $payment = $this->createPlacedOrder();
+        $this->payInShop();
+        $orderId = $this->payu->lastOrderId();
+        $this->payu->setOrderStatus($orderId, 'PENDING');
+        $this->notifyOrder($orderId);
+
+        $this->applyTransition($payment, PaymentTransitions::TRANSITION_CANCEL);
+
+        self::assertCount(1, $this->payu->requests('DELETE', '#^/api/v2_1/orders/' . $orderId . '$#'));
+        self::assertSame('PENDING', $this->details($payment)->getOrderStatus($orderId));
+        self::assertSame(PaymentRequestInterface::STATE_PROCESSING, $this->paymentRequests(PaymentRequestInterface::ACTION_CANCEL)[0]->getState());
+
+        $this->payu->setOrderStatus($orderId, $finalStatus);
+        if ('notification' === $checkedBy) {
+            self::assertSame(Response::HTTP_OK, $this->notifyOrder($orderId)->getStatusCode());
+        } else {
+            $this->dispatchPaymentRequest($payment, PaymentRequestInterface::ACTION_STATUS);
+        }
+
+        $requests = $this->paymentRequests(PaymentRequestInterface::ACTION_CANCEL);
+        self::assertCount(1, $requests);
+        self::assertSame($expectedState, $requests[0]->getState());
+        $payment = $this->reloadPayment($payment);
+        self::assertSame('cancelled', $payment->getState());
+        self::assertSame($finalStatus, PaymentDetails::of($payment)->getOrderStatus($orderId));
+        self::assertSame($warnings, array_column(PaymentDetails::of($payment)->warnings(), 'type'));
     }
 
     public function test_cancel_request_for_a_payment_that_was_not_cancelled_in_sylius_keeps_the_payu_order_open(): void

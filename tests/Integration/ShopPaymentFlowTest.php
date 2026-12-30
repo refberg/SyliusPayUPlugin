@@ -701,7 +701,13 @@ final class ShopPaymentFlowTest extends IntegrationTestCase
 
         self::assertSame(Response::HTTP_OK, $this->notifyOrder($paidOrderId)->getStatusCode());
 
-        self::assertSame('CANCELED', $this->payu->order($otherOrderId)['status']);
+        self::assertCount(1, $this->payu->requests('DELETE', '#^/api/v2_1/orders/' . $otherOrderId . '$#'));
+        if ('PENDING' === $otherOrderStatus) {
+            self::assertSame('PENDING', $this->details($payment)->getOrderStatus($otherOrderId));
+            $this->payu->setOrderStatus($otherOrderId, 'CANCELED');
+            $body = $this->payu->orderNotificationBody($otherOrderId);
+            self::assertSame(Response::HTTP_OK, $this->notify($body, FakePayU::signatureHeader($body, 'other-second-key'), 'PAYU2')->getStatusCode());
+        }
         self::assertSame('CANCELED', $this->details($payment)->getOrderStatus($otherOrderId));
         self::assertSame('completed', $this->reloadPayment($payment)->getState());
     }

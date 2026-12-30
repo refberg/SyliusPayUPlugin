@@ -20,6 +20,7 @@ use function array_values;
 use function count;
 use function explode;
 use function hash;
+use function in_array;
 use function is_scalar;
 use function is_string;
 use function json_decode;
@@ -367,8 +368,8 @@ final class FakePayU
             return self::json(404, ['status' => ['statusCode' => 'DATA_NOT_FOUND']]);
         }
 
-        // The PayU sandbox answers 200 SUCCESS for a COMPLETED order too and leaves it COMPLETED.
-        if ('COMPLETED' !== $this->orders[$orderId]['status']) {
+        // The PayU sandbox answers 200 SUCCESS for a COMPLETED order too and leaves it COMPLETED; a PENDING one is canceled a few seconds later.
+        if (!in_array($this->orders[$orderId]['status'], ['COMPLETED', 'PENDING'], true)) {
             $this->orders[$orderId]['status'] = 'CANCELED';
         }
 
